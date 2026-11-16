@@ -2,6 +2,7 @@
 /pkg/
 /src/
 /subprojects/*/
+/subprojects/.wraplock
 
 # Python bytecode cache
 shoescripts/__pycache__/
