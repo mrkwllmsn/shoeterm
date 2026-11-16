@@ -1,22 +1,22 @@
 #!/bin/sh
 # prompt-banner.sh — a vector-graphics prompt banner for shoeterm/foot.
 #
-# Draws a small card *above* your shell prompt each time the prompt is shown:
-# user@host, the current git branch (if any), and the time. PS1 itself stays a
-# plain string, so line editing / history are never disturbed — the banner is
-# emitted from PROMPT_COMMAND and the cursor scrolls to a clean line beneath it.
+# Replaces your shell prompt with a graphic card: user@host, current directory,
+# git branch (if any), and the time — with "$ " appearing inline at the end of
+# the banner's first row, ready for typing.
 #
 #   Try it:   ./bld/debug/foot sh -c '. ./prompt-banner.sh; exec bash'
 #   Use it:   add to ~/.bashrc:   . /path/to/prompt-banner.sh
 #
 # Honours the same env switches as the other userland scripts:
 #   PROMPT_BANNER_FORCE=1   always draw graphics (even when $TERM isn't foot)
-#   PROMPT_BANNER_PLAIN=1   never draw graphics (disable the banner)
+#   PROMPT_BANNER_PLAIN=1   never draw graphics (plain PS1 unchanged)
 #
-# Why a graphic above the prompt and not inline: a drawn canvas reuses the
-# sixel pipeline, which advances the cursor to *below* the image (CLAUDE.md /
-# sixel.c:sixel_emit_image). So a banner stacks above the prompt nicely, but a
-# glyph you could type next to on the same line isn't possible with this model.
+# How inline "$ " works: sixel emission leaves the cursor at the banner's last
+# row (sixel.c:sixel_emit_image). We then set PS1 to contain cursor-up + cursor-
+# right escape sequences wrapped in \[...\] so readline treats them as zero-width.
+# Bash displays PS1, the cursor jumps to the banner's first row / right edge, and
+# "$ " appears there. Line editing and history are unaffected.
 
 # ---- capability gate (PLAIN beats FORCE, like shoestring/shoelace) ----------
 __pb_graphics_ok() {
@@ -57,46 +57,55 @@ __pb_draw() {
         || git rev-parse --short HEAD 2>/dev/null`
     clock=`date +%H:%M`
     who="$USER@${HOSTNAME%%.*}"
+    wd="${PWD##*/}"                                        # basename of cwd only
+    [ -z "$wd" ] && wd="/"                               # root edge case
     [ "$status" = 0 ] && dot='#38e0ff' || dot='#ff5277'   # ok=cyan, error=red
 
-    # card geometry (pixels)
-    ox=4; oy=2; CW=420; CH=40
+    # card geometry — oy+CH must fit in one cell row (≤ __PB_CH)
+    ox=2; oy=0; CW=480; CH=15
     cols=$(( (ox + CW + __PB_CW - 1) / __PB_CW ))
-    rows=$(( (oy + CH + __PB_CH - 1) / __PB_CH ))
+    rows=$(( (oy + CH + __PB_CH - 1) / __PB_CH ))   # = 1
+
+    # horizontal layout: positions computed from right so branch/clock don't clash
+    text_y=12
+    clk_x=$(( ox + CW - ${#clock} * __PB_CW - 8 ))
+    branch_x=$(( clk_x - (${#branch} + 5) * __PB_CW - 12 ))
+    lbl_x=$(( ox + 26 ))
+    path_x=$(( lbl_x + (${#who} + 1) * __PB_CW ))
 
     {
         printf '\033P>g\n'
         printf 'size %d %d\n' "$cols" "$rows"
         printf 'bg none\n'
 
-        # rounded panel + left accent bar
-        printf 'pen #1b1230d8\n';  printf 'rrectf %d %d %d %d 8\n' "$ox" "$oy" "$CW" "$CH"
-        printf 'pen %s\n' "$dot";  printf 'rrectf %d %d 6 %d 3\n'  $((ox+8)) $((oy+8)) $((CH-16))
+        # panel + thin left accent bar
+        printf 'pen #1b1230e8\n';  printf 'rrectf %d %d %d %d 3\n' "$ox" "$oy" "$CW" "$CH"
+        printf 'pen %s\n' "$dot";  printf 'rrectf %d 2 4 11 2\n'    $((ox+3))
 
         # status dot
-        printf 'pen %s\n' "$dot";  printf 'circf %d %d 4\n' $((ox+26)) $((oy+CH/2))
+        printf 'pen %s\n' "$dot";  printf 'circf %d %d 3\n' $((ox+16)) $((CH/2))
 
-        # user@host (bright) and a soft flourish under it
-        printf 'pen #ffffff\n';    printf 'text %d %d %s\n' $((ox+40)) $((oy+13)) "$who"
-        printf 'pen #dc82f0aa\n'
-        printf 'bezier %d %d %d %d %d %d %d %d\n' \
-            $((ox+40)) $((oy+24)) $((ox+130)) $((oy+20)) \
-            $((ox+220)) $((oy+28)) $((ox+CW-90)) $((oy+24))
+        # user@host (bright) + :path (muted) on one line
+        printf 'pen #ffffff\n';    printf 'text %d %d %s\n' "$lbl_x"  "$text_y" "$who"
+        printf 'pen #6878a0\n';    printf 'text %d %d :%s\n' "$path_x" "$text_y" "$wd"
 
-        # branch (if any) + clock, right-aligned-ish using the char-width estimate
+        # git branch (cyan, right of centre)
         [ -n "$branch" ] && {
-            printf 'pen #8be9fd\n'; printf 'text %d %d %s\n' $((ox+40)) $((oy+34)) "git:$branch"
+            printf 'pen #8be9fd\n'; printf 'text %d %d git:%s\n' "$branch_x" "$text_y" "$branch"
         }
-        clk_x=$(( ox + CW - ${#clock} * __PB_CW - 12 ))
-        printf 'pen #b8a8e8\n';     printf 'text %d %d %s\n' "$clk_x" $((oy+13)) "$clock"
+
+        # clock (muted purple, right-aligned)
+        printf 'pen #b8a8e8\n';    printf 'text %d %d %s\n' "$clk_x" "$text_y" "$clock"
 
         printf '\033\\'
     } 2>/dev/null
 
-    # The sixel pipeline leaves the cursor on the image's *last* row
-    # (sixel.c:sixel_emit_image), so drop one line to keep the prompt clear
-    # of the card's bottom edge.
+    # Sixel pipeline leaves cursor on the banner's last row; \n moves one line below.
+    # PS1 then moves the cursor back UP to the banner's first row and RIGHT past the
+    # image width — "$ " appears inline at the end of the banner. The escape sequences
+    # are wrapped in \[...\] so readline treats them as zero-width (line editing safe).
     printf '\n'
+    PS1='\[\e['"${rows}"'A\e['"${cols}"'C\]\$ '
 
     return $status
 }
