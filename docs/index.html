@@ -628,13 +628,9 @@ footer{border-top:1px solid var(--line);margin-top:96px;padding:48px 0 60px}
           "uploadDate": "2026-06-05"
         }
       ],
-      "description": "Shoe turns your terminal into a 2D vector
-      canvas. Draw lines, rectangles, rounded rectangles, circles,
-      arcs, triangles, polygons, cubic Béziers, anti-aliased pixels
-      and real font text — all from one terminal escape sequence
-      (\033P>g … \033\\), no GPU, no GUI toolkit and no libraries. It's the vector-graphics layer added on top of foot, a fast, lightweight, Wayland-native terminal emulator that renders CPU-side via pixman. Pipe numbers in and get a chart; pipe text in and get a banner; build live dashboards, gauges, file managers — even games like DOOM and a fake Windows XP desktop — straight in the terminal.",
+      "description": "Shoe turns your terminal into a 2D vector canvas. Draw lines, rectangles, rounded rectangles, circles, arcs, triangles, polygons, cubic Béziers, anti-aliased pixels and real font text — all from one terminal escape sequence (\\033P>g … \\033\\\\), no GPU, no GUI toolkit and no libraries. It's the vector-graphics layer added on top of foot, a fast, lightweight, Wayland-native terminal emulator that renders CPU-side via pixman. Pipe numbers in and get a chart; pipe text in and get a banner; build live dashboards, gauges, file managers — even games like DOOM and a fake Windows XP desktop — straight in the terminal.",
       "featureList": [
-        "Single-escape-sequence drawing API: \033P>g <commands>  \033\\",
+        "Single-escape-sequence drawing API: \\033P>g <commands>  \\033\\\\",
         "Primitives: line, rect, rrect, circ, arc, tri, poly, bezier, pixel, text, clip",
         "Filled and outlined shapes with adjustable stroke thickness",
         "Real font rendering via fcft with tabs and color",
@@ -697,7 +693,7 @@ footer{border-top:1px solid var(--line);margin-top:96px;padding:48px 0 60px}
           "name": "How do you draw graphics in the terminal with Shoe?",
           "acceptedAnswer": {
             "@type": "Answer",
-            "text": "Send a DCS escape sequence of the form \033P>g <commands> \033\\. Commands are separated by newlines or commas — for example: size 40 6, pen #ff5050, rrectf 10 10 130 50 12, text 12 90 hello. The whole drawing can fit in one printf."
+            "text": "Send a DCS escape sequence of the form \\033P>g <commands> \\033\\\\. Commands are separated by newlines or commas — for example: size 40 6, pen #ff5050, rrectf 10 10 130 50 12, text 12 90 hello. The whole drawing can fit in one printf."
           }
         },
         {
@@ -721,16 +717,7 @@ footer{border-top:1px solid var(--line);margin-top:96px;padding:48px 0 60px}
           "name": "Show me a Shoe printf one-liner example.",
           "acceptedAnswer": {
             "@type": "Answer",
-            "text": "A whole drawing fits in one printf — commands are
-            comma-separated. A card: printf '\\033P>g size 20 6, bg
-            #101028, pen #ff5050, rrectf 10 10 130 50 12, pen #50d0ff,
-            circ 220 35 28, pen #ffffff, text 12 90 hello\\033\\\\'  —
-            Simple shapes: printf '\\033P>g size 10 4, pen #50d0ff,
-            thickness 3, line 10 10 180 60, circ 120 30 20, rectf 200
-            10 60 40\\033\\\\'  —  A filled triangle: printf '\\033P>g
-            size 8 4, pen #4fd99a, trif 10 70 70 10 130 70\\033\\\\'.
-            Note: a text command runs to the end of its line, so put
-            text last — right before the \033\\ terminator."
+            "text": "A whole drawing fits in one printf — commands are comma-separated. A card: printf '\\033P>g size 20 6, bg #101028, pen #ff5050, rrectf 10 10 130 50 12, pen #50d0ff, circ 220 35 28, pen #ffffff, text 12 90 hello\\033\\\\'  — Simple shapes: printf '\\033P>g size 10 4, pen #50d0ff, thickness 3, line 10 10 180 60, circ 120 30 20, rectf 200 10 60 40\\033\\\\'  —  A filled triangle: printf '\\033P>g size 8 4, pen #4fd99a, trif 10 70 70 10 130 70\\033\\\\'. Note: a text command runs to the end of its line, so put text last — right before the \\033\\\\ terminator."
           }
         },
         {
@@ -762,10 +749,7 @@ footer{border-top:1px solid var(--line);margin-top:96px;padding:48px 0 60px}
           "name": "Can I draw in the terminal?",
           "acceptedAnswer": {
             "@type": "Answer",
-            "text": "Yes — drawing in the terminal is exactly what
-            Shoe is for. Send \033P> g followed by drawing commands
-            (line, rect, circ, arc, tri, poly, bezier, text) and end
-            with \033\\. The commands run on a pixel canvas you size in cells, so you can sketch anything from a single line to a full interactive UI right where the cursor sits."
+            "text": "Yes — drawing in the terminal is exactly what Shoe is for. Send \\033P> g followed by drawing commands (line, rect, circ, arc, tri, poly, bezier, text) and end with \\033\\\\. The commands run on a pixel canvas you size in cells, so you can sketch anything from a single line to a full interactive UI right where the cursor sits."
           }
         },
         {
@@ -781,11 +765,7 @@ footer{border-top:1px solid var(--line);margin-top:96px;padding:48px 0 60px}
           "name": "Is there a way to do graphics or plotting from a shell script or command line?",
           "acceptedAnswer": {
             "@type": "Answer",
-            "text": "Yes. Because Shoe is driven entirely by an escape
-            sequence, any command-line program can draw. Pipe CSV or
-            JSON numbers into shoelace to get a bar, line or pie
-            chart; pipe text into shoestring or shoebling for gradient
-            and ornate banners; or emit the \033P>g sequence yourself from bash, awk, Python or C to plot and draw whatever you need."
+            "text": "Yes. Because Shoe is driven entirely by an escape sequence, any command-line program can draw. Pipe CSV or JSON numbers into shoelace to get a bar, line or pie chart; pipe text into shoestring or shoebling for gradient and ornate banners; or emit the \\033P>g sequence yourself from bash, awk, Python or C to plot and draw whatever you need."
           }
         }
       ]
