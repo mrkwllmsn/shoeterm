@@ -230,5 +230,5 @@ printf '\033P>g size 16 6, bg #14142a, pen #ffd060, thickness 3, arc 100 60 40 0
 - [`doc/vector-graphics.md`](doc/vector-graphics.md) — full protocol + the
   `shoescripts/` gallery (`draw-demo.sh`, `welcome.sh`, `shoestring`,
   `shoebling`, `shoelace`, `shoetree`, `memtop.sh`, `shoestat`, `slippers`,
-  `shoom`, `shoexp`, `shoemac`).
+  `shoom`, `shoehop`, `shoexp`, `shoemac`).
 - `shoescripts/draw-demo.sh` — runnable guided tour of every primitive.

@@ -583,6 +583,11 @@ footer{border-top:1px solid var(--line);margin-top:96px;padding:48px 0 60px}
         },
         {
           "@type": "ImageObject",
+          "contentUrl": "https://mrkwllmsn.github.io/shoeterm/assets/shoehop.png",
+          "caption": "shoehop, a side-scrolling platformer: a red sneaker runs across a sunset canyon stage past gems and spikes, all drawn in the terminal."
+        },
+        {
+          "@type": "ImageObject",
           "contentUrl": "https://mrkwllmsn.github.io/shoeterm/assets/shoexp.png",
           "caption": "A lovingly fake, mouse-driven Windows XP desktop — Bliss wallpaper, taskbar, draggable windows — all drawn in the terminal."
         },
@@ -1068,6 +1073,34 @@ footer{border-top:1px solid var(--line);margin-top:96px;padding:48px 0 60px}
         </div>
       </div>
 
+      <!-- shoehop — feature row, image left -->
+      <div class="shot g-wide reveal galrow">
+        <div class="term">
+          <div class="term-bar"><span class="t">Shoe — shoehop</span><span class="ctl"><i></i><b></b><s></s></span></div>
+          <button class="zoomable" type="button" data-full="assets/shoehop.png"
+            aria-label="Open the full-size shoehop screenshot">
+            <img src="assets/shoehop.png" loading="lazy" alt="shoehop, a side-scrolling platformer rendered entirely in Shoe vector graphics: Lacey the red sneaker on the Amber Canyon stage under a striped sunset sun, an arc of blue gems, a row of silver spikes, dusky dunes and a glass HUD with lives, score, stage name and timer"/>
+            <span class="zoom-hint">⤢ Click to enlarge</span>
+          </button>
+        </div>
+        <div class="cap">
+          <span class="k">shoehop</span>
+          <div>
+            <h3>Run, jump, stomp</h3>
+            <p>A side-scrolling platformer starring Lacey, a small red sneaker.
+              Three hand-built stages (Meadow Morning, Amber Canyon and Starlight
+              Ruins), each with its own palette and parallax sky, mountains, hills
+              and clouds. Gems to grab, crates to bump, springs, moving platforms,
+              spikes, slugs and bats to stomp. It uses the kitty keyboard protocol
+              for real key-release events, so you can hold to run and tap for a
+              short hop. Arrows or A/D to run, Space to jump.</p>
+            <a class="btn btn-primary"
+                href="https://raw.githubusercontent.com/mrkwllmsn/shoeterm/refs/heads/shoe-vector-graphics/shoescripts/shoehop">
+                Goto shoehop</a>
+          </div>
+        </div>
+      </div>
+
       <!-- memtop — full-width banner strip -->
       <div class="shot g-banner reveal">
         <div class="term">
@@ -1415,7 +1448,8 @@ footer{border-top:1px solid var(--line);margin-top:96px;padding:48px 0 60px}
   const items=['size 20 6','pen #ff5050','rrectf 10 10 130 50 12','circ 220 35 28',
     'thickness 4','bezier · cubic curves','poly · scanline fill','text · fcft fonts',
     'arc 0 → 180°','clip / noclip','#rrggbbaa or none','redrawn in place',
-    'frogger · one canvas / tick','shoom · raycaster in a rectf'];
+    'frogger · one canvas / tick','shoom · raycaster in a rectf',
+    'shoehop · platformer, kitty keys'];
   const m=document.getElementById('marquee');
   const make=()=>items.map(t=>`<span><b>▸</b> ${t}</span>`).join('');
   m.innerHTML=make()+make();

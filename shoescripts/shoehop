@@ -1,0 +1,2113 @@
+#!/usr/bin/env python3
+# shoehop - a side-scrolling platformer drawn entirely with foot's
+# vector-graphics protocol. Run, jump and stomp your way through three hand-
+# built stages as Lacey, a small red sneaker with big ambitions.
+#
+#   Run it:  ./bld/debug/foot sh -c 'python3 shoescripts/shoehop'
+#   or, installed on PATH inside foot:   shoehop
+#
+# How it draws: the level is a tile grid (15 rows tall, a few hundred columns
+# wide). Every frame we walk the columns inside the camera window and emit one
+# comma-delimited DCS drawing program - parallax sky / mountains / hills /
+# clouds, then tiles (interior dirt merged into one rect per run), gems,
+# enemies, particles, the player and a glass HUD - and redraw it at the home
+# position over the previous frame, exactly like shoom / shuggy.
+#
+# Input: a platformer needs real key *release* events (holding right to run,
+# letting go of jump early for a short hop), which plain terminal input can't
+# give. shoehop pushes the kitty keyboard protocol (`CSI > 11 u`: disambiguate
+# + event types + all keys as escapes), which foot supports, so it receives
+# press / repeat / release for every key. If the terminal doesn't answer the
+# `CSI ? u` query it falls back to key-repeat timing (sluggier, but playable).
+#
+# Controls:
+#   Left/Right, A/D     run                Space, Up, W, Z, K   jump
+#   Shift (held)        sprint             P                    pause
+#   R                   restart stage      Q / Esc              quit
+#
+# Collect gems (100), stomp slugs and bats (200), bump crates from below, ride
+# moving platforms and springs, touch the checkpoint flag, reach the goal pole.
+# Spikes, pits and side-on enemy contact cost a life. Leftover time is bonus.
+#
+# Env:  SHOEHOP_FORCE=1     draw even if $TERM isn't foot-like
+#       SHOEHOP_PLAIN=1     never draw (print a notice and exit)
+#       SHOEHOP_SELFTEST=1  simulate + render headless, print stats, exit
+#       SHOEHOP_LEVEL=1..3  start on a given stage
+#   shoehop --dump [level] [x]   print one gameplay frame's DCS to stdout
+#
+# Stdlib only; no dependencies.
+
+import math
+import os
+import re
+import select
+import signal
+import sys
+import time
+
+ESC = "\033"
+ROWS = 15                 # level height in tiles
+
+# --------------------------------------------------------------------------- #
+#  colour helpers
+# --------------------------------------------------------------------------- #
+def _rgb(c):
+    c = c.lstrip("#")
+    return int(c[0:2], 16), int(c[2:4], 16), int(c[4:6], 16)
+
+
+def mix(a, b, t):
+    t = 0.0 if t < 0 else 1.0 if t > 1 else t
+    ra, ga, ba = _rgb(a)
+    rb, gb, bb = _rgb(b)
+    return "#%02x%02x%02x" % (int(ra + (rb - ra) * t),
+                              int(ga + (gb - ga) * t),
+                              int(ba + (bb - ba) * t))
+
+
+def lighten(c, t):
+    return mix(c, "#ffffff", t)
+
+
+def darken(c, t):
+    return mix(c, "#000000", t)
+
+
+def alpha(c, a):
+    a = 0.0 if a < 0 else 1.0 if a > 1 else a
+    return c[:7] + "%02x" % int(a * 255)
+
+
+# --------------------------------------------------------------------------- #
+#  themes (one per stage)
+# --------------------------------------------------------------------------- #
+THEMES = [
+    {   # 1 - Meadow Morning
+        "sky0": "#3f8fe0", "sky1": "#cdeeff", "sun": "#fff3b0", "sun_y": 0.18,
+        "sun_x": 0.78, "night": False,
+        "mount": "#8fb6d8", "snow": "#eef6ff", "hill": "#5fae6a", "hill2": "#4a9a58",
+        "cloud": "#ffffff", "grass": "#5cc93e", "grass_hi": "#9be86a",
+        "dirt": "#8a5a32", "dirt_dk": "#6e4526", "stone": "#9aa3ad",
+        "plank": "#b07a40", "accent": "#ffcf3a",
+    },
+    {   # 2 - Amber Canyon (sunset)
+        "sky0": "#5a3a8a", "sky1": "#ffb070", "sun": "#ffe08a", "sun_y": 0.55,
+        "sun_x": 0.30, "night": False,
+        "mount": "#c0605a", "snow": None, "hill": "#a8452a", "hill2": "#8a3622",
+        "cloud": "#ffd0b0", "grass": "#e0a040", "grass_hi": "#ffd27a",
+        "dirt": "#b5532e", "dirt_dk": "#8e3d20", "stone": "#c79a74",
+        "plank": "#8a5a30", "accent": "#ff7a3a",
+    },
+    {   # 3 - Starlight Ruins (night)
+        "sky0": "#070a22", "sky1": "#3a2a6a", "sun": "#f4f0d8", "sun_y": 0.16,
+        "sun_x": 0.70, "night": True,
+        "mount": "#2a2650", "snow": "#5a5a8a", "hill": "#1f3a4a", "hill2": "#183040",
+        "cloud": "#6a6aa0", "grass": "#3fb39a", "grass_hi": "#7fe8cf",
+        "dirt": "#4a3a5a", "dirt_dk": "#382a46", "stone": "#6a6f8c",
+        "plank": "#6a5a7a", "accent": "#7fd8ff",
+    },
+]
+
+UI_TEXT = "#eef2fb"
+UI_MUTED = "#9aa6c4"
+UI_GLASS = "#0b1124"
+
+
+# --------------------------------------------------------------------------- #
+#  graphics-capable terminal detection (same contract as the other shoe tools)
+# --------------------------------------------------------------------------- #
+def graphics_ok():
+    if os.environ.get("SHOEHOP_PLAIN"):
+        return False
+    if os.environ.get("SHOEHOP_FORCE"):
+        return True
+    if not sys.stdout.isatty():
+        return False
+    term = os.environ.get("TERM", "")
+    return "foot" in term or "ghostty" in term
+
+
+# --------------------------------------------------------------------------- #
+#  drawing-command buffer
+# --------------------------------------------------------------------------- #
+def sanitize(s):
+    return "".join(ch for ch in s if " " <= ch <= "~")
+
+
+class Canvas:
+    def __init__(self):
+        self.lines = []
+        self.geo = []
+
+    def _flush(self):
+        if self.geo:
+            self.lines.append(",".join(self.geo))
+            self.geo = []
+
+    def pen(self, color):
+        self.geo.append("pen " + color)
+
+    def thickness(self, n):
+        self.geo.append("thickness %d" % max(1, min(48, int(n))))
+
+    def textmode(self, mode, scale=0):
+        self.geo.append("textmode %s %d" % (mode, int(scale)))
+
+    def rectf(self, x, y, w, h):
+        if w > 0 and h > 0:
+            self.geo.append("rectf %d %d %d %d" % (int(x), int(y), int(w), int(h)))
+
+    def rect(self, x, y, w, h):
+        self.geo.append("rect %d %d %d %d" % (int(x), int(y), int(w), int(h)))
+
+    def rrectf(self, x, y, w, h, r):
+        if w > 0 and h > 0:
+            self.geo.append("rrectf %d %d %d %d %d" % (int(x), int(y), int(w), int(h),
+                                                       int(min(r, w / 2, h / 2))))
+
+    def rrect(self, x, y, w, h, r):
+        self.geo.append("rrect %d %d %d %d %d" % (int(x), int(y), int(w), int(h),
+                                                  int(min(r, w / 2, h / 2))))
+
+    def line(self, x0, y0, x1, y1):
+        self.geo.append("line %d %d %d %d" % (int(x0), int(y0), int(x1), int(y1)))
+
+    def trif(self, x0, y0, x1, y1, x2, y2):
+        self.geo.append("trif %d %d %d %d %d %d" % (
+            int(x0), int(y0), int(x1), int(y1), int(x2), int(y2)))
+
+    def circf(self, cx, cy, r):
+        if r >= 0.5:
+            self.geo.append("circf %d %d %d" % (int(cx), int(cy), max(1, int(r))))
+
+    def circ(self, cx, cy, r):
+        self.geo.append("circ %d %d %d" % (int(cx), int(cy), max(1, int(r))))
+
+    def arc(self, cx, cy, r, a0, a1):
+        self.geo.append("arc %d %d %d %d %d" % (int(cx), int(cy), int(r), int(a0), int(a1)))
+
+    def polyf(self, *pts):
+        self.geo.append("polyf " + " ".join("%d" % int(p) for p in pts))
+
+    def vgrad(self, x, y, w, h, c0, c1, steps=16):
+        if w <= 0 or h <= 0:
+            return
+        steps = max(1, min(steps, int(h)))
+        for i in range(steps):
+            y0 = y + h * i // steps
+            y1 = y + h * (i + 1) // steps
+            if y1 > y0:
+                self.pen(mix(c0, c1, i / max(1, steps - 1)))
+                self.rectf(x, y0, w, y1 - y0)
+
+    def text(self, x, y, s):
+        self._flush()
+        self.lines.append("text %d %d %s" % (int(x), int(y), sanitize(s)))
+
+    def dcs(self, cols, rows, bg="#000000"):
+        self._flush()
+        body = "\n".join(self.lines)
+        # synchronized update (?2026) so a frame never shows half-drawn
+        return "%s[?2026h%s[H%sP>g\nsize %d %d\nbg %s\n%s\n%s\\%s[?2026l" % (
+            ESC, ESC, ESC, cols, rows, bg, body, ESC, ESC)
+
+
+# --------------------------------------------------------------------------- #
+#  levels
+# --------------------------------------------------------------------------- #
+SOLID = set("#BCUS")      # ground, stone block, crate, used crate, spring
+
+
+class Level:
+    """Builder for a tile map. Heights count up from the bottom row."""
+
+    def __init__(self, name, theme, width, time_limit=240):
+        self.name = name
+        self.theme = theme
+        self.W = width
+        self.time_limit = time_limit
+        self.grid = [[" "] * width for _ in range(ROWS)]
+        self.gems = []           # (x, y) centres
+        self.ents = []           # ("slug", x) / ("bat", x, y)
+        self.movers = []         # dict specs
+        self.start = 2
+        self.checkpoints = []
+        self.goal = width - 6
+
+    def ground(self, x0, x1, h):
+        for x in range(x0, min(x1, self.W)):
+            for y in range(ROWS - h, ROWS):
+                self.grid[y][x] = "#"
+
+    def top(self, x):
+        for y in range(ROWS):
+            if self.grid[y][x] in SOLID:
+                return y
+        return ROWS
+
+    def blocks(self, x0, x1, y, ch="B"):
+        for x in range(x0, x1):
+            self.grid[y][x] = ch
+
+    def column(self, x, y0, y1, ch="B"):
+        for y in range(y0, y1):
+            self.grid[y][x] = ch
+
+    def crate(self, x, y):
+        self.grid[y][x] = "C"
+
+    def plat(self, x0, x1, y):
+        for x in range(x0, x1):
+            self.grid[y][x] = "="
+
+    def spikes(self, x0, x1):
+        for x in range(x0, x1):
+            y = self.top(x) - 1
+            if y >= 0:
+                self.grid[y][x] = "^"
+
+    def spring(self, x):
+        self.grid[self.top(x) - 1][x] = "S"
+
+    def gem_row(self, x0, x1, y, step=1):
+        for x in range(x0, x1, step):
+            self.gems.append((x + 0.5, y + 0.5))
+
+    def gem_arc(self, x0, x1, y, h):
+        n = x1 - x0
+        for i in range(n + 1):
+            t = i / max(1, n)
+            self.gems.append((x0 + i + 0.5, y + 0.5 - h * 4 * t * (1 - t)))
+
+    def slug(self, x):
+        self.ents.append(("slug", x))
+
+    def bat(self, x, y):
+        self.ents.append(("bat", x, y))
+
+    def mover(self, x0, x1, y, w=3, speed=2.4, axis="x"):
+        # axis x: travels x0..x1 at row y;  axis y: column x0, travels y..x1 rows
+        self.movers.append({"x0": x0, "x1": x1, "y": y, "w": w,
+                            "speed": speed, "axis": axis})
+
+
+def level_meadow():
+    L = Level("MEADOW MORNING", 0, 152, 240)
+    L.ground(0, 25, 3)
+    L.start = 3
+    L.gem_row(6, 11, 10)
+    L.crate(11, 8)
+    L.slug(16)
+    L.blocks(17, 22, 8)
+    L.crate(19, 8)
+    L.gem_row(18, 21, 7)
+    L.plat(25, 29, 9)                       # over the first pit
+    L.gem_arc(24, 30, 7, 2)
+    L.ground(29, 50, 3)
+    L.ground(34, 41, 5)
+    L.gem_row(35, 40, 8)
+    L.slug(44)
+    L.slug(47)
+    L.gem_arc(50, 55, 9, 3)                 # pit 50-54
+    L.ground(55, 81, 3)
+    L.blocks(60, 61, 11); L.blocks(61, 62, 10); L.column(61, 10, 12)
+    L.column(62, 9, 12)
+    L.gem_row(60, 63, 7)
+    L.checkpoints.append(66)
+    L.spikes(70, 73)
+    L.plat(69, 75, 9)
+    L.gem_row(69, 75, 8)
+    L.bat(78, 7)
+    L.mover(82, 86, 10, 3, 2.2)             # pit 81-88
+    L.gem_row(83, 87, 8)
+    L.ground(89, 121, 3)
+    L.spring(95)
+    L.plat(97, 105, 4)
+    L.gem_row(97, 105, 3)
+    L.slug(101)
+    L.slug(108)
+    L.crate(112, 8); L.blocks(111, 112, 8); L.blocks(113, 114, 8)
+    L.crate(114, 8); L.blocks(115, 116, 8)
+    L.ground(116, 121, 5)
+    L.ground(121, 126, 7)
+    L.gem_row(121, 126, 6)
+    L.ground(126, 152, 3)
+    L.slug(133)
+    L.gem_row(136, 141, 10)
+    L.goal = 145
+    return L
+
+
+def level_canyon():
+    L = Level("AMBER CANYON", 1, 172, 240)
+    L.ground(0, 19, 3)
+    L.start = 3
+    L.gem_row(4, 8, 10)
+    L.spikes(10, 12)
+    L.gem_arc(9, 13, 9, 2)
+    L.gem_arc(18, 22, 8, 2)                 # pit 19-21
+    L.ground(22, 30, 4)
+    L.bat(26, 7)
+    L.mover(31, 36, 10, 3, 2.4)             # wide pit 30-39
+    L.gem_row(32, 39, 8)
+    L.ground(40, 55, 3)
+    L.blocks(44, 49, 8)
+    L.crate(45, 8); L.crate(47, 8)
+    L.slug(50); L.slug(53)
+    L.ground(55, 62, 5)
+    L.spikes(58, 60)
+    L.plat(63, 66, 8)                       # pit 62-65
+    L.gem_row(63, 66, 7)
+    L.ground(66, 90, 3)
+    L.checkpoints.append(68)
+    L.spring(76)
+    L.plat(78, 87, 3)
+    L.gem_row(78, 87, 2)
+    L.slug(80)
+    L.spikes(84, 87)
+    L.mover(91, 95, 10, 3, 2.6)             # pit 90-99
+    L.mover(97, 4, 9, 2, 1.8, axis="y")     # vertical lift, column 97, rows 9..4
+    L.gem_row(96, 100, 5)
+    L.ground(100, 126, 4)
+    L.bat(106, 6); L.bat(114, 7)
+    L.column(110, 8, 11); L.column(111, 7, 11)
+    L.gem_row(110, 112, 5)
+    L.slug(118); L.slug(122)
+    L.ground(126, 140, 3)
+    L.spikes(130, 134)
+    L.plat(129, 135, 9)
+    L.gem_row(129, 135, 8)
+    L.gem_arc(139, 145, 8, 3)               # pit 140-143
+    L.ground(144, 172, 3)
+    L.crate(150, 8); L.blocks(149, 150, 8); L.blocks(151, 152, 8)
+    L.slug(155)
+    L.goal = 164
+    return L
+
+
+def level_ruins():
+    L = Level("STARLIGHT RUINS", 2, 190, 260)
+    L.ground(0, 16, 3)
+    L.start = 3
+    L.gem_row(5, 10, 10)
+    L.column(10, 10, 12); L.column(11, 10, 12)
+    L.gem_row(10, 12, 9)
+    L.gem_arc(15, 21, 7, 2)                 # pit 16-19
+    L.ground(20, 34, 3)
+    L.bat(25, 8); L.slug(29)
+    L.spikes(31, 34)
+    L.ground(34, 38, 5)
+    L.mover(39, 46, 9, 3, 2.8)              # pit 38-49
+    L.bat(44, 5)
+    L.gem_row(40, 48, 7, 2)
+    L.ground(50, 70, 3)
+    L.blocks(53, 58, 8); L.crate(55, 8)
+    L.slug(57); L.slug(63)
+    L.spikes(66, 70)
+    L.plat(65, 71, 9)
+    L.checkpoints.append(73)
+    L.ground(70, 84, 3)
+    L.mover(85, 3, 11, 2, 2.2, axis="y")    # lift up to the high ledge
+    L.ground(88, 96, 9)
+    L.gem_row(88, 96, 4)
+    L.bat(92, 3)
+    L.ground(98, 104, 2)
+    L.spring(99)
+    L.plat(101, 108, 4)
+    L.gem_row(102, 108, 3)
+    L.mover(109, 113, 6, 3, 2.6)            # pit 104-120
+    L.mover(117, 7, 11, 2, 2.0, axis="y")
+    L.ground(120, 140, 3)
+    L.slug(124); L.slug(129); L.slug(134)
+    L.blocks(126, 133, 7); L.crate(128, 7); L.crate(131, 7)
+    L.gem_row(126, 133, 6)
+    L.checkpoints.append(138)
+    L.ground(140, 148, 3)
+    L.spikes(142, 147)
+    L.plat(141, 148, 9)
+    L.bat(146, 6)
+    L.gem_arc(148, 153, 8, 2)               # pit 148-151
+    L.ground(152, 190, 3)
+    L.ground(156, 160, 5); L.ground(160, 164, 7)
+    L.gem_row(160, 164, 6)
+    L.bat(168, 7); L.slug(172)
+    L.goal = 182
+    return L
+
+
+LEVELS = [level_meadow, level_canyon, level_ruins]
+
+
+# --------------------------------------------------------------------------- #
+#  entities
+# --------------------------------------------------------------------------- #
+class Enemy:
+    __slots__ = ("kind", "x", "y", "w", "h", "dir", "bx", "by", "phase",
+                 "alive", "dead_t")
+
+    def __init__(self, kind, x, y, phase):
+        self.kind = kind
+        self.alive = True
+        self.dead_t = 0.0
+        self.phase = phase
+        self.dir = -1
+        if kind == "slug":
+            self.w, self.h = 0.9, 0.62
+        else:
+            self.w, self.h = 0.8, 0.6
+        self.x, self.y = x, y
+        self.bx, self.by = x, y
+
+
+class Mover:
+    __slots__ = ("x", "y", "w", "lo", "hi", "speed", "axis", "dir", "dx", "dy")
+
+    def __init__(self, spec):
+        self.axis = spec["axis"]
+        self.w = spec["w"]
+        self.speed = spec["speed"]
+        self.dir = 1
+        self.dx = self.dy = 0.0
+        if self.axis == "x":
+            self.lo, self.hi = float(spec["x0"]), float(spec["x1"])
+            self.x, self.y = self.lo, float(spec["y"])
+        else:
+            # column x0, travels between rows y (low end) and x1 (high end)
+            self.x = float(spec["x0"])
+            self.lo, self.hi = float(spec["x1"]), float(spec["y"])
+            self.y = self.hi
+            self.dir = -1
+
+    def update(self, dt):
+        ox, oy = self.x, self.y
+        if self.axis == "x":
+            self.x += self.dir * self.speed * dt
+            if self.x >= self.hi:
+                self.x, self.dir = self.hi, -1
+            elif self.x <= self.lo:
+                self.x, self.dir = self.lo, 1
+        else:
+            self.y += self.dir * self.speed * dt
+            if self.y >= self.hi:
+                self.y, self.dir = self.hi, -1
+            elif self.y <= self.lo:
+                self.y, self.dir = self.lo, 1
+        self.dx, self.dy = self.x - ox, self.y - oy
+
+
+# --------------------------------------------------------------------------- #
+#  physics constants  (tiles, seconds)
+# --------------------------------------------------------------------------- #
+PW, PH = 0.74, 0.86       # player hitbox
+RUN = 7.5
+SPRINT = 10.5
+ACC_GROUND = 55.0
+ACC_AIR = 32.0
+FRICTION = 48.0
+GRAVITY = 62.0
+JUMP_V = 20.5             # apex ~3.4 tiles
+JUMP_CUT = 0.45
+MAX_FALL = 22.0
+SPRING_V = 33.0
+STOMP_V = 13.0
+COYOTE = 0.10
+JUMP_BUFFER = 0.13
+STEP = 1.0 / 120.0
+HOLD_FALLBACK = 0.55      # without key-release events: hold window per press
+
+
+class Game:
+    def __init__(self, cw, ch, cols, rows):
+        self.cw, self.ch = cw, ch
+        self.relayout(cols, rows)
+        self.kitty = False
+        self.keys = {}           # token -> True (kitty) / last-press time (fallback)
+        self.t = 0.0
+        self.score = 0
+        self.lives = 3
+        self.level_idx = 0
+        self.mode = "title"      # title | intro | play | dead | clear | over | win | pause
+        self.mode_t = 0.0
+        self.particles = []
+        self.floaters = []
+        self.load_level(0)
+
+    # ---- layout ------------------------------------------------------------ #
+    def relayout(self, cols, rows):
+        self.cols, self.rows = cols, rows
+        self.Wpx = cols * self.cw
+        self.Hpx = rows * self.ch
+        self.T = max(12, self.Hpx // ROWS)
+        self.oy = self.Hpx - ROWS * self.T
+        self.view_w = self.Wpx / self.T
+
+    # ---- level state ------------------------------------------------------- #
+    def load_level(self, idx):
+        self.level_idx = idx
+        L = LEVELS[idx]()
+        self.L = L
+        self.theme = THEMES[L.theme]
+        self.grid = [row[:] for row in L.grid]
+        self.LW = L.W
+        self.gems = list(L.gems)
+        self.enemies = []
+        for k, e in enumerate(L.ents):
+            if e[0] == "slug":
+                x = e[1]
+                y = L.top(x) - 0.62
+                self.enemies.append(Enemy("slug", x + 0.05, y, k * 1.7))
+            else:
+                self.enemies.append(Enemy("bat", e[1], e[2], k * 1.3))
+        self.movers = [Mover(m) for m in L.movers]
+        self.checkpoint = L.start
+        self.cp_hit = set()
+        self.time_left = float(L.time_limit)
+        self.level_gems = 0
+        self.particles = []
+        self.floaters = []
+        self.spawn()
+        self.cam = max(0.0, self.px - self.view_w * 0.35)
+        self.sprung = {}         # (x,y) -> anim timer
+
+    def spawn(self):
+        x = self.checkpoint
+        self.px = x + 0.5 - PW / 2
+        self.py = self.L.top(x) - PH - 0.01
+        self.vx = self.vy = 0.0
+        self.face = 1
+        self.on_ground = True
+        self.riding = None
+        self.coyote = 0.0
+        self.jbuf = 0.0
+        self.jumping = False
+        self.squash = 0.0        # +: squashed (landing), -: stretched (jump)
+        self.vy_land = 0.0
+        self.run_phase = 0.0
+
+    # ---- input ------------------------------------------------------------- #
+    def key_down(self, tok, now):
+        first = not self.held(tok, now)
+        self.keys[tok] = True if self.kitty else now
+        # fallback mode can't tell a repeat from a fresh tap, so every press counts
+        if tok == "jump" and (first or not self.kitty):
+            self.jbuf = JUMP_BUFFER
+
+    def key_up(self, tok):
+        self.keys.pop(tok, None)
+        if tok == "jump" and self.vy < 0 and self.jumping:
+            self.vy *= JUMP_CUT
+            self.jumping = False
+
+    def held(self, tok, now):
+        v = self.keys.get(tok)
+        if v is None:
+            return False
+        if v is True:
+            return True
+        return now - v < HOLD_FALLBACK
+
+    # ---- tile queries ------------------------------------------------------ #
+    def tile(self, tx, ty):
+        if ty < 0 or ty >= ROWS:
+            return " "
+        if tx < 0 or tx >= self.LW:
+            return "#"
+        return self.grid[ty][tx]
+
+    def solid(self, tx, ty):
+        if tx < 0 or tx >= self.LW:
+            return True
+        return self.tile(tx, ty) in SOLID
+
+    # ---- simulation -------------------------------------------------------- #
+    def update(self, dt, now):
+        self.t += dt
+        self.mode_t += dt
+        self._update_fx(dt)
+        if self.mode == "intro" and self.mode_t > 1.8:
+            self.mode, self.mode_t = "play", 0.0
+        elif self.mode == "dead":
+            self.vy = min(MAX_FALL, self.vy + GRAVITY * 0.7 * dt)
+            self.py += self.vy * dt
+            if self.mode_t > 1.6:
+                if self.lives <= 0:
+                    self.mode, self.mode_t = "over", 0.0
+                else:
+                    self.spawn()
+                    self.time_left = max(self.time_left, 60.0)
+                    self.mode, self.mode_t = "play", 0.0
+        elif self.mode == "clear":
+            self.keys.clear()                  # let Lacey coast to a stop
+            for _ in range(int(dt / STEP) + 1):
+                self._step(STEP, now)
+            # count leftover time into the score
+            if self.time_left > 0:
+                n = min(self.time_left, dt * 90)
+                self.time_left -= n
+                self.score += int(n * 10 + 0.5)
+            elif self.mode_t > 3.2:
+                if self.level_idx + 1 < len(LEVELS):
+                    self.load_level(self.level_idx + 1)
+                    self.mode, self.mode_t = "intro", 0.0
+                else:
+                    self.mode, self.mode_t = "win", 0.0
+        elif self.mode == "play":
+            self.time_left -= dt
+            if self.time_left <= 0:
+                self.time_left = 0
+                self.die()
+                return
+            acc = dt
+            while acc > 1e-6:
+                h = min(STEP, acc)
+                self._step(h, now)
+                acc -= h
+                if self.mode != "play":
+                    break
+        # camera
+        target = self.px + PW / 2 - self.view_w * (0.42 if self.face > 0 else 0.58)
+        target = max(0.0, min(self.LW - self.view_w, target))
+        self.cam += (target - self.cam) * min(1.0, dt * 5.0)
+        self.cam = max(0.0, min(max(0.0, self.LW - self.view_w), self.cam))
+
+    def _step(self, dt, now):
+        left = self.held("left", now)
+        right = self.held("right", now)
+        top_speed = SPRINT if self.held("sprint", now) else RUN
+        want = (1 if right else 0) - (1 if left else 0)
+        acc = ACC_GROUND if self.on_ground else ACC_AIR
+        if want:
+            self.face = want
+            if self.vx * want < 0:
+                acc *= 1.8              # snappy turnaround
+            if self.vx * want < top_speed:
+                self.vx = want * min(top_speed, self.vx * want + acc * dt)
+            else:                       # over the cap (sprint released): ease down
+                self.vx = want * max(top_speed, self.vx * want - FRICTION * 0.5 * dt)
+        elif self.on_ground:
+            dec = FRICTION * dt
+            self.vx = 0.0 if abs(self.vx) <= dec else self.vx - math.copysign(dec, self.vx)
+        else:
+            self.vx *= (1 - 1.2 * dt)
+
+        # jump (buffered + coyote time)
+        self.jbuf = max(0.0, self.jbuf - dt)
+        self.coyote = self.coyote - dt if not self.on_ground else COYOTE
+        if self.jbuf > 0 and self.coyote > 0:
+            self.vy = -JUMP_V - abs(self.vx) * 0.25
+            self.jbuf = self.coyote = 0.0
+            self.on_ground = False
+            self.riding = None
+            self.jumping = True
+            self.squash = -0.35
+            self._dust(self.px + PW / 2, self.py + PH, 5)
+        self.vy = min(MAX_FALL, self.vy + GRAVITY * dt)
+        if self.vy >= 0:
+            self.jumping = False
+
+        # carried by a platform
+        if self.riding is not None:
+            self.px += self.riding.dx
+            self.py += self.riding.dy
+
+        was_ground = self.on_ground
+        self._move_x(self.vx * dt)
+        self._move_y(self.vy * dt)
+        if self.on_ground and not was_ground:
+            self.squash = min(0.4, 0.12 + abs(self.vy_land) / 60)
+            if self.vy_land > 14:
+                self._dust(self.px + PW / 2, self.py + PH, 6)
+        self.squash *= (1 - 10 * dt)
+        if self.on_ground and abs(self.vx) > 0.3:
+            self.run_phase += abs(self.vx) * dt * 2.2
+
+        self._hazards()
+        self._pickups()
+        if self.mode != "play":
+            return
+        self._enemies(dt)
+        for m in self.movers:
+            m.update(dt)
+        if self.py > ROWS + 1:
+            self.die()
+
+    def _move_x(self, d):
+        if d == 0:
+            return
+        self.px += d
+        y0 = int(math.floor(self.py + 0.02))
+        y1 = int(math.floor(self.py + PH - 0.02))
+        if d > 0:
+            tx = int(math.floor(self.px + PW))
+            for ty in range(y0, y1 + 1):
+                if self.solid(tx, ty):
+                    self.px = tx - PW - 1e-4
+                    self.vx = 0.0
+                    break
+        else:
+            tx = int(math.floor(self.px))
+            for ty in range(y0, y1 + 1):
+                if self.solid(tx, ty):
+                    self.px = tx + 1 + 1e-4
+                    self.vx = 0.0
+                    break
+
+    def _move_y(self, d):
+        prev_bottom = self.py + PH
+        self.py += d
+        self.vy_land = 0.0
+        x0 = int(math.floor(self.px + 0.02))
+        x1 = int(math.floor(self.px + PW - 0.02))
+        if d >= 0:
+            landed = False
+            ty = int(math.floor(self.py + PH))
+            spring = None
+            for tx in range(x0, x1 + 1):
+                c = self.tile(tx, ty)
+                if c in SOLID or (c == "=" and prev_bottom <= ty + 0.05):
+                    landed = True
+                    if c == "S":
+                        spring = (tx, ty)
+            # moving platforms (one-way, from above)
+            plat = None
+            for m in self.movers:
+                if (self.px + PW > m.x + 0.05 and self.px < m.x + m.w - 0.05
+                        and prev_bottom <= m.y + 0.08 + max(0.0, m.dy)
+                        and self.py + PH >= m.y):
+                    plat = m
+                    break
+            if landed and (plat is None or ty <= plat.y):
+                self.vy_land = self.vy
+                self.py = ty - PH
+                self.vy = 0.0
+                self.on_ground = True
+                self.riding = None
+                if spring:
+                    self.vy = -SPRING_V
+                    self.on_ground = False
+                    self.jumping = False
+                    self.sprung[spring] = 0.35
+                    self.squash = -0.5
+                return
+            if plat is not None:
+                self.vy_land = self.vy
+                self.py = plat.y - PH
+                self.vy = 0.0
+                self.on_ground = True
+                self.riding = plat
+                return
+            self.on_ground = False
+            self.riding = None
+        else:
+            self.on_ground = False
+            self.riding = None
+            ty = int(math.floor(self.py))
+            hit = None
+            for tx in range(x0, x1 + 1):
+                if self.solid(tx, ty):
+                    if hit is None or abs(tx + 0.5 - (self.px + PW / 2)) < \
+                            abs(hit + 0.5 - (self.px + PW / 2)):
+                        hit = tx
+            if hit is not None:
+                self.py = ty + 1 + 1e-4
+                self.vy = 0.0
+                self.jumping = False
+                if self.tile(hit, ty) == "C":
+                    self.grid[ty][hit] = "U"
+                    self.level_gems += 1
+                    self.score += 100
+                    self._sparkle(hit + 0.5, ty - 0.3, self.theme["accent"], 10)
+                    self.floaters.append([hit + 0.5, ty - 0.6, "+100", 0.0])
+                    self.particles.append({"k": "gem", "x": hit + 0.5, "y": ty,
+                                           "vx": 0.0, "vy": -9.0, "life": 0.55,
+                                           "max": 0.55, "c": "#5fe8ff", "s": 0.3})
+                else:
+                    self._dust(hit + 0.5, ty + 1, 3)
+
+    def _hazards(self):
+        x0 = int(math.floor(self.px + 0.1))
+        x1 = int(math.floor(self.px + PW - 0.1))
+        y0 = int(math.floor(self.py + 0.1))
+        y1 = int(math.floor(self.py + PH - 0.05))
+        for ty in range(y0, y1 + 1):
+            for tx in range(x0, x1 + 1):
+                if self.tile(tx, ty) == "^" and self.py + PH > ty + 0.45:
+                    self.die()
+                    return
+
+    def _pickups(self):
+        cx, cy = self.px + PW / 2, self.py + PH / 2
+        keep = []
+        for g in self.gems:
+            if abs(g[0] - cx) < 0.62 and abs(g[1] - cy) < 0.72:
+                self.score += 100
+                self.level_gems += 1
+                self._sparkle(g[0], g[1], "#7ff0ff", 7)
+            else:
+                keep.append(g)
+        self.gems = keep
+        for c in self.L.checkpoints:
+            if c not in self.cp_hit and abs(c + 0.5 - cx) < 0.8:
+                self.cp_hit.add(c)
+                self.checkpoint = c
+                self.floaters.append([c + 0.5, self.py - 0.6, "CHECKPOINT", 0.0])
+                self._sparkle(c + 0.5, self.L.top(c) - 3, "#7dff8a", 12)
+        if abs(self.L.goal + 0.5 - cx) < 0.7 and self.mode == "play":
+            self.mode, self.mode_t = "clear", 0.0
+            self.vx = 0.0
+            self.score += 1000
+            self.floaters.append([self.L.goal + 0.5, self.py - 1.0, "+1000", 0.0])
+            self._sparkle(self.L.goal + 0.5, self.L.top(self.L.goal) - 6, "#ffe080", 22)
+
+    def _enemies(self, dt):
+        for e in self.enemies:
+            if not e.alive:
+                e.dead_t += dt
+                continue
+            if abs(e.x - self.px) > self.view_w + 6:
+                continue                       # dormant off-screen
+            if e.kind == "slug":
+                nx = e.x + e.dir * 1.6 * dt
+                ahead = nx + (e.w if e.dir > 0 else 0)
+                tx = int(math.floor(ahead))
+                ty = int(math.floor(e.y + e.h - 0.05))
+                below = int(math.floor(e.y + e.h + 0.1))
+                if self.solid(tx, ty) or not (self.solid(tx, below) or
+                                              self.tile(tx, below) == "="):
+                    e.dir = -e.dir
+                else:
+                    e.x = nx
+            else:
+                ph = self.t * 0.9 + e.phase
+                nx = e.bx + math.sin(ph) * 2.6
+                e.dir = 1 if nx > e.x else -1
+                e.x = nx
+                e.y = e.by + math.sin(self.t * 3.1 + e.phase) * 0.45
+            # contact
+            if (self.px < e.x + e.w - 0.08 and self.px + PW > e.x + 0.08 and
+                    self.py < e.y + e.h - 0.05 and self.py + PH > e.y + 0.08):
+                if self.vy > 0 and self.py + PH - self.vy * dt * 2 <= e.y + e.h * 0.55:
+                    e.alive = False
+                    self.vy = -(JUMP_V * 0.85 if self.held("jump", time.monotonic())
+                                else STOMP_V)
+                    self.jumping = True
+                    self.score += 200
+                    self.floaters.append([e.x + e.w / 2, e.y - 0.3, "+200", 0.0])
+                    self._poof(e.x + e.w / 2, e.y + e.h / 2)
+                else:
+                    self.die()
+                    return
+
+    def die(self):
+        if self.mode != "play":
+            return
+        self.lives -= 1
+        self.mode, self.mode_t = "dead", 0.0
+        self.vy = -16.0
+        self._poof(self.px + PW / 2, self.py + PH / 2)
+
+    # ---- particles --------------------------------------------------------- #
+    def _dust(self, x, y, n):
+        for i in range(n):
+            a = (i / max(1, n - 1)) * math.pi
+            self.particles.append({"k": "dust", "x": x, "y": y - 0.05,
+                                   "vx": math.cos(a) * 2.4, "vy": -abs(math.sin(a)) * 1.5 - 0.3,
+                                   "life": 0.4, "max": 0.4, "c": "#ffffff", "s": 0.16})
+
+    def _sparkle(self, x, y, col, n):
+        for i in range(n):
+            a = i * 2 * math.pi / n + self.t
+            sp = 3.0 + (i % 3)
+            self.particles.append({"k": "spark", "x": x, "y": y,
+                                   "vx": math.cos(a) * sp, "vy": math.sin(a) * sp - 1.5,
+                                   "life": 0.55, "max": 0.55, "c": col, "s": 0.12})
+
+    def _poof(self, x, y):
+        for i in range(10):
+            a = i * 2 * math.pi / 10
+            self.particles.append({"k": "dust", "x": x, "y": y,
+                                   "vx": math.cos(a) * 3.2, "vy": math.sin(a) * 3.2,
+                                   "life": 0.45, "max": 0.45, "c": "#f4f0ff", "s": 0.22})
+
+    def _update_fx(self, dt):
+        alive = []
+        for p in self.particles:
+            p["life"] -= dt
+            if p["life"] <= 0:
+                continue
+            p["x"] += p["vx"] * dt
+            p["y"] += p["vy"] * dt
+            p["vy"] += (6.0 if p["k"] != "gem" else 22.0) * dt
+            alive.append(p)
+        self.particles = alive
+        for f in self.floaters:
+            f[3] += dt
+            f[1] -= dt * 1.2
+        self.floaters = [f for f in self.floaters if f[3] < 1.0]
+        for k in list(self.sprung):
+            self.sprung[k] -= dt
+            if self.sprung[k] <= 0:
+                del self.sprung[k]
+
+    # ======================================================================= #
+    #  rendering
+    # ======================================================================= #
+    def sx(self, wx):
+        return (wx - self.cam) * self.T
+
+    def sy(self, wy):
+        return self.oy + wy * self.T
+
+    def render(self):
+        cv = Canvas()
+        self._render_sky(cv)
+        self._render_far(cv)
+        self._render_tiles(cv)
+        self._render_goal(cv)
+        self._render_movers(cv)
+        self._render_gems(cv)
+        self._render_enemies(cv)
+        self._render_player(cv)
+        self._render_fx(cv)
+        self._render_hud(cv)
+        if self.mode in ("title", "intro", "clear", "over", "win", "pause"):
+            self._render_overlay(cv)
+        return cv.dcs(self.cols, self.rows, bg=self.theme["sky0"])
+
+    # ---- background -------------------------------------------------------- #
+    def _render_sky(self, cv):
+        th = self.theme
+        W, H = self.Wpx, self.Hpx
+        hz = self.sy(ROWS - 3)
+        cv.vgrad(0, 0, W, hz, th["sky0"], th["sky1"], 28)
+        cv.pen(th["sky1"])
+        cv.rectf(0, hz, W, H - hz)
+        if th["night"]:
+            for i in range(70):
+                sxp = ((i * 7919) % 1000) / 1000.0
+                syp = ((i * 104729) % 1000) / 1000.0
+                x = (sxp * (W + 200) - self.cam * self.T * 0.03) % (W + 200) - 100
+                y = syp * hz * 0.75
+                tw = 0.5 + 0.5 * math.sin(self.t * (1.5 + i % 5) + i)
+                cv.pen(alpha("#ffffff", 0.35 + 0.6 * tw))
+                r = 1 + (i % 7 == 0)
+                cv.rectf(x, y, r + 1, r + 1)
+        # sun / moon with glow
+        cx = W * th["sun_x"] - self.cam * self.T * 0.02
+        cy = hz * th["sun_y"] if th["sun_y"] < 0.5 else hz * th["sun_y"]
+        R = max(14, self.T * 1.3)
+        glow = ((2.6, 0.05), (1.9, 0.08), (1.4, 0.13)) if th["night"] else \
+            ((2.6, 0.10), (1.9, 0.16), (1.4, 0.25))
+        for k, a in glow:
+            cv.pen(alpha(th["sun"], a))
+            cv.circf(cx, cy, R * k)
+        cv.pen(th["sun"])
+        cv.circf(cx, cy, R)
+        if th["night"]:                      # full moon: soft maria + craters
+            for ox, oy, rr in ((-0.35, -0.2, 0.28), (0.25, 0.15, 0.36), (-0.1, 0.45, 0.18),
+                               (0.42, -0.4, 0.14)):
+                cv.pen(alpha("#b8b4a0", 0.55))
+                cv.circf(cx + R * ox, cy + R * oy, R * rr)
+            cv.pen(alpha("#ffffff", 0.35))
+            cv.circf(cx - R * 0.3, cy - R * 0.35, R * 0.22)
+        elif not th["snow"]:                 # sunset: banded sun
+            for k in range(4):
+                yy = cy + R * (0.15 + 0.2 * k)
+                cv.pen(mix(th["sky1"], th["sun"], 0.25))
+                cv.rectf(cx - R, yy, R * 2, max(2, R * (0.05 + 0.03 * k)))
+
+    def _ridge(self, cv, par, base, amp, k, col, seed, snow=None):
+        W = self.Wpx
+        off = self.cam * self.T * par
+        step = max(10, W // 56)
+        pts = [0, self.Hpx]
+        peaks = []
+        x = -step
+        while x <= W + step:
+            wx = (x + off) * k
+            y = base - amp * (0.55 * math.sin(wx * 0.0031 + seed)
+                              + 0.30 * math.sin(wx * 0.0083 + seed * 2.1)
+                              + 0.15 * math.sin(wx * 0.021 + seed * 0.7) + 0.6)
+            pts += [x, y]
+            peaks.append((x, y))
+            x += step
+        pts += [W + step, self.Hpx]
+        cv.pen(col)
+        cv.polyf(*pts)
+        if snow:
+            cv.pen(snow)
+            lim = base - amp * 1.05
+            for i in range(1, len(peaks) - 1):
+                x0, y0 = peaks[i]
+                if y0 < lim and y0 <= peaks[i - 1][1] and y0 <= peaks[i + 1][1]:
+                    s = (lim - y0) * 0.9 + 4
+                    cv.trif(x0, y0, x0 - s * 1.2, y0 + s, x0 + s * 1.2, y0 + s)
+
+    def _render_far(self, cv):
+        th = self.theme
+        T = self.T
+        hz = self.sy(ROWS - 3)
+        sky = th["sky1"]
+        self._ridge(cv, 0.08, hz - T * 0.5, T * 4.2, 0.55, mix(th["mount"], sky, 0.35), 1.3,
+                    mix(th["snow"], sky, 0.3) if th["snow"] else None)
+        # clouds
+        W = self.Wpx
+        for i in range(6):
+            span = W + T * 8
+            x = ((i * 0.37 % 1.0) * span - self.cam * T * 0.18 - self.t * T * 0.15) % span - T * 4
+            y = hz * (0.14 + 0.11 * (i % 3))
+            s = T * (0.7 + 0.25 * (i % 3))
+            cv.pen(mix(th["cloud"], th["sky0"], 0.35) if th["night"]
+                   else alpha(th["cloud"], 0.85))
+            cv.rrectf(x - s * 1.6, y, s * 3.4, s * 0.8, s * 0.4)
+            cv.circf(x - s * 0.5, y + s * 0.1, s * 0.62)
+            cv.circf(x + s * 0.55, y + s * 0.05, s * 0.8)
+        self._ridge(cv, 0.22, hz + T * 0.6, T * 2.4, 1.1, mix(th["hill"], sky, 0.25), 4.1)
+        self._ridge(cv, 0.40, hz + T * 1.6, T * 1.6, 1.7, th["hill2"], 7.7)
+
+    # ---- tiles ------------------------------------------------------------- #
+    def _render_tiles(self, cv):
+        th = self.theme
+        T = self.T
+        c0 = max(0, int(self.cam) - 1)
+        c1 = min(self.LW, int(self.cam + self.view_w) + 2)
+        grid = self.grid
+        # pass 1: merged interior dirt runs
+        cv.pen(th["dirt"])
+        for ty in range(ROWS):
+            row = grid[ty]
+            run = None
+            for tx in range(c0, c1 + 1):
+                interior = tx < c1 and row[tx] == "#" and ty > 0 and grid[ty - 1][tx] == "#"
+                if interior and run is None:
+                    run = tx
+                elif not interior and run is not None:
+                    x0 = int(self.sx(run))
+                    cv.rectf(x0, self.sy(ty), int(self.sx(tx)) - x0, T + 1)
+                    run = None
+        # pebbles
+        cv.pen(th["dirt_dk"])
+        for ty in range(ROWS):
+            for tx in range(c0, c1):
+                if grid[ty][tx] == "#" and ty > 0 and grid[ty - 1][tx] == "#":
+                    hsh = (tx * 73856093 ^ ty * 19349663) & 0xffff
+                    if hsh % 3 == 0:
+                        px = self.sx(tx) + T * (0.15 + (hsh % 7) * 0.1)
+                        py = self.sy(ty) + T * (0.2 + (hsh % 5) * 0.13)
+                        cv.rrectf(px, py, T * 0.18, T * 0.11, T * 0.05)
+        # pass 2: everything else
+        for ty in range(ROWS):
+            for tx in range(c0, c1):
+                c = grid[ty][tx]
+                if c == " ":
+                    continue
+                x, y = int(self.sx(tx)), int(self.sy(ty))
+                w = int(self.sx(tx + 1)) - x
+                if c == "#":
+                    if ty == 0 or grid[ty - 1][tx] != "#":
+                        self._tile_grass(cv, x, y, w, tx, ty)
+                    # side shading where the ground drops away
+                    if tx > 0 and grid[ty][tx - 1] not in SOLID:
+                        cv.pen(alpha("#000000", 0.18))
+                        cv.rectf(x, y + T * 0.3, max(2, T * 0.08), T * 0.7 + 1)
+                    if tx + 1 < self.LW and grid[ty][tx + 1] not in SOLID:
+                        cv.pen(alpha("#000000", 0.25))
+                        cv.rectf(x + w - max(2, T * 0.1), y + T * 0.3, max(2, T * 0.1), T * 0.7 + 1)
+                elif c == "B":
+                    self._tile_stone(cv, x, y, w)
+                elif c == "C":
+                    self._tile_crate(cv, x, y, w, False)
+                elif c == "U":
+                    self._tile_crate(cv, x, y, w, True)
+                elif c == "=":
+                    self._tile_plank(cv, x, y, w, tx, ty)
+                elif c == "^":
+                    self._tile_spikes(cv, x, y, w)
+                elif c == "S":
+                    self._tile_spring(cv, x, y, w, self.sprung.get((tx, ty), 0.0))
+
+    def _tile_grass(self, cv, x, y, w, tx, ty):
+        th = self.theme
+        T = self.T
+        cv.pen(th["dirt"])
+        cv.rectf(x, y, w, T + 1)
+        cap = T * 0.30
+        cv.pen(darken(th["grass"], 0.18))
+        cv.rectf(x, y, w, cap + T * 0.08)
+        cv.pen(th["grass"])
+        cv.rectf(x, y, w, cap)
+        # scalloped fringe
+        n = 3
+        for i in range(n):
+            fx = x + w * (i + 0.5) / n
+            cv.circf(fx, y + cap, T * 0.11)
+        cv.pen(th["grass_hi"])
+        cv.rectf(x, y, w, max(2, T * 0.07))
+        # tufts
+        hsh = (tx * 2654435761) & 0xffff
+        if hsh % 4 == 0:
+            bx = x + T * (0.2 + (hsh % 5) * 0.12)
+            cv.pen(th["grass"])
+            cv.trif(bx, y, bx + T * 0.06, y - T * 0.2, bx + T * 0.12, y)
+            cv.trif(bx + T * 0.1, y, bx + T * 0.2, y - T * 0.14, bx + T * 0.24, y)
+        elif hsh % 7 == 1 and not self.theme["night"]:
+            bx = x + T * 0.5
+            cv.pen("#3a8a2a")
+            cv.line(bx, y, bx, y - T * 0.22)
+            cv.pen("#ffffff" if hsh % 2 else "#ff7aa8")
+            cv.circf(bx, y - T * 0.25, T * 0.07)
+
+    def _tile_stone(self, cv, x, y, w):
+        th = self.theme
+        T = self.T
+        base = th["stone"]
+        cv.pen(darken(base, 0.35))
+        cv.rrectf(x, y, w, T, T * 0.12)
+        cv.pen(base)
+        cv.rrectf(x + 1, y + 1, w - 2, T - T * 0.14, T * 0.1)
+        cv.pen(lighten(base, 0.35))
+        cv.rectf(x + T * 0.1, y + 2, w - T * 0.2, max(2, T * 0.08))
+        cv.pen(darken(base, 0.18))
+        cv.rectf(x + T * 0.12, y + T * 0.5, w - T * 0.24, max(1, T * 0.05))
+        cv.rectf(x + T * 0.5, y + T * 0.15, max(1, T * 0.05), T * 0.35)
+
+    def _tile_crate(self, cv, x, y, w, used):
+        T = self.T
+        if used:
+            cv.pen("#5e5650")
+            cv.rrectf(x, y, w, T, T * 0.1)
+            cv.pen("#857a70")
+            cv.rrectf(x + T * 0.08, y + T * 0.08, w - T * 0.16, T * 0.84, T * 0.06)
+            cv.pen("#6e655d")
+            for k in (0.3, 0.55, 0.8):
+                cv.rectf(x + T * 0.12, y + T * k, w - T * 0.24, max(1, T * 0.04))
+            return
+        bob = math.sin(self.t * 4) * 0.5 + 0.5
+        cv.pen("#7a4a1c")
+        cv.rrectf(x, y, w, T, T * 0.1)
+        cv.pen("#d18f3e")
+        cv.rrectf(x + T * 0.08, y + T * 0.08, w - T * 0.16, T * 0.84, T * 0.06)
+        cv.pen("#b0722c")
+        cv.thickness(max(2, T * 0.08))
+        cv.line(x + T * 0.16, y + T * 0.16, x + w - T * 0.16, y + T * 0.84)
+        cv.line(x + w - T * 0.16, y + T * 0.16, x + T * 0.16, y + T * 0.84)
+        cv.thickness(1)
+        cv.pen("#f5c06a")
+        cv.rectf(x + T * 0.1, y + T * 0.1, w - T * 0.2, max(1, T * 0.05))
+        # glinting gem hint in the middle
+        cx, cy, r = x + w / 2, y + T / 2, T * 0.16
+        cv.pen(mix("#3fb8ff", "#bff6ff", bob))
+        cv.polyf(cx, cy - r, cx + r * 0.8, cy, cx, cy + r, cx - r * 0.8, cy)
+
+    def _tile_plank(self, cv, x, y, w, tx, ty):
+        th = self.theme
+        T = self.T
+        h = T * 0.32
+        cv.pen(darken(th["plank"], 0.35))
+        cv.rectf(x, y + 2, w, h)
+        cv.pen(th["plank"])
+        cv.rectf(x, y, w, h - 2)
+        cv.pen(lighten(th["plank"], 0.3))
+        cv.rectf(x, y, w, max(1, T * 0.05))
+        cv.pen(darken(th["plank"], 0.25))
+        cv.rectf(x + w - 1, y, 1, h)
+        cv.pen("#d8d8e0")
+        cv.circf(x + T * 0.18, y + h * 0.45, max(1, T * 0.035))
+        cv.circf(x + T * 0.82, y + h * 0.45, max(1, T * 0.035))
+        # brackets at run ends
+        left_end = self.tile(tx - 1, ty) != "="
+        right_end = self.tile(tx + 1, ty) != "="
+        cv.pen(darken(th["plank"], 0.4))
+        if left_end:
+            cv.trif(x + T * 0.1, y + h, x + T * 0.35, y + h, x + T * 0.1, y + h + T * 0.28)
+        if right_end:
+            cv.trif(x + w - T * 0.1, y + h, x + w - T * 0.35, y + h, x + w - T * 0.1, y + h + T * 0.28)
+
+    def _tile_spikes(self, cv, x, y, w):
+        T = self.T
+        n = 3
+        bw = w / n
+        for i in range(n):
+            bx = x + i * bw
+            tipx, tipy = bx + bw / 2, y + T * 0.32
+            cv.pen("#9aa6b8")
+            cv.trif(bx, y + T, tipx, tipy, bx + bw, y + T)
+            cv.pen("#e6ecf6")
+            cv.trif(bx + 1, y + T, tipx, tipy, tipx, y + T)
+        cv.pen("#5c6576")
+        cv.rectf(x, y + T * 0.9, w, T * 0.1 + 1)
+
+    def _tile_spring(self, cv, x, y, w, anim):
+        T = self.T
+        comp = math.sin(min(1.0, anim / 0.35) * math.pi) * 0.25
+        top = y + T * (0.25 - comp + 0.0)
+        cv.pen("#3a3f4c")
+        cv.rrectf(x + T * 0.12, y + T * 0.78, w - T * 0.24, T * 0.22, T * 0.06)
+        cv.pen("#c6ccd8")
+        cv.thickness(max(2, T * 0.07))
+        n = 4
+        yb = y + T * 0.78
+        seg = (yb - (top + T * 0.18)) / n
+        for i in range(n):
+            ya = yb - i * seg
+            cv.line(x + T * 0.28, ya, x + w - T * 0.28, ya - seg / 2)
+            cv.line(x + w - T * 0.28, ya - seg / 2, x + T * 0.28, ya - seg)
+        cv.thickness(1)
+        cv.pen("#e8403a")
+        cv.rrectf(x + T * 0.06, top, w - T * 0.12, T * 0.2, T * 0.08)
+        cv.pen("#ff9a8a")
+        cv.rectf(x + T * 0.14, top + 2, w - T * 0.28, max(1, T * 0.04))
+
+    # ---- goal / checkpoints ------------------------------------------------ #
+    def _render_goal(self, cv):
+        T = self.T
+        th = self.theme
+        for c in self.L.checkpoints:
+            x = self.sx(c + 0.5)
+            if x < -T * 3 or x > self.Wpx + T * 3:
+                continue
+            gy = self.sy(self.L.top(c))
+            on = c in self.cp_hit
+            h = T * 2.6
+            cv.pen("#c8ccd6")
+            cv.rectf(x - T * 0.05, gy - h, max(2, T * 0.1), h)
+            cv.pen("#f0f2f8")
+            cv.circf(x, gy - h, T * 0.1)
+            col = "#3fd06a" if on else "#8a8f9a"
+            wave = math.sin(self.t * 6) * T * 0.08 if on else 0
+            cv.pen(col)
+            cv.polyf(x + T * 0.05, gy - h + T * 0.1, x + T * 0.9, gy - h + T * 0.35 + wave,
+                     x + T * 0.05, gy - h + T * 0.65)
+            cv.pen("#5a5f6a")
+            cv.rrectf(x - T * 0.25, gy - T * 0.12, T * 0.5, T * 0.12, T * 0.04)
+        g = self.L.goal
+        x = self.sx(g + 0.5)
+        if -T * 4 < x < self.Wpx + T * 4:
+            gy = self.sy(self.L.top(g))
+            h = T * 6.2
+            # pole with shading
+            cv.pen("#6a7080")
+            cv.rectf(x - T * 0.09, gy - h, T * 0.18, h)
+            cv.pen("#e4e8f0")
+            cv.rectf(x - T * 0.09, gy - h, T * 0.07, h)
+            cv.pen(th["accent"])
+            cv.circf(x, gy - h, T * 0.22)
+            cv.pen(lighten(th["accent"], 0.5))
+            cv.circf(x - T * 0.07, gy - h - T * 0.07, T * 0.07)
+            # checkered banner, gently waving
+            bw, bh = T * 2.0, T * 1.2
+            cells_x, cells_y = 5, 3
+            for i in range(cells_x):
+                for j in range(cells_y):
+                    w0 = math.sin(self.t * 4 + i * 0.9) * T * 0.12 * (i / cells_x)
+                    w1 = math.sin(self.t * 4 + (i + 1) * 0.9) * T * 0.12 * ((i + 1) / cells_x)
+                    xa = x + T * 0.09 + bw * i / cells_x
+                    xb = x + T * 0.09 + bw * (i + 1) / cells_x
+                    ya = gy - h + T * 0.25 + bh * j / cells_y
+                    yb = gy - h + T * 0.25 + bh * (j + 1) / cells_y
+                    cv.pen("#1c1f2a" if (i + j) % 2 else "#f6f7fb")
+                    cv.polyf(xa, ya + w0, xb, ya + w1, xb, yb + w1, xa, yb + w0)
+            cv.pen("#4a4f5c")
+            cv.rrectf(x - T * 0.4, gy - T * 0.2, T * 0.8, T * 0.2, T * 0.06)
+
+    def _render_movers(self, cv):
+        T = self.T
+        th = self.theme
+        for m in self.movers:
+            x, y = self.sx(m.x), self.sy(m.y)
+            w = m.w * T
+            if x > self.Wpx or x + w < 0:
+                continue
+            h = T * 0.42
+            cv.pen(alpha("#000000", 0.25))
+            cv.rrectf(x + 3, y + 4, w, h, T * 0.12)
+            cv.pen(darken(th["stone"], 0.3))
+            cv.rrectf(x, y, w, h, T * 0.12)
+            cv.pen(th["stone"])
+            cv.rrectf(x + 2, y + 2, w - 4, h - T * 0.12, T * 0.1)
+            cv.pen(lighten(th["stone"], 0.4))
+            cv.rectf(x + T * 0.15, y + 2, w - T * 0.3, max(2, T * 0.06))
+            cv.pen(th["accent"])
+            for k in range(m.w):
+                cv.circf(x + T * (k + 0.5), y + h * 0.55, max(2, T * 0.06))
+
+    # ---- gems -------------------------------------------------------------- #
+    def _gem(self, cv, cx, cy, r, phase):
+        tw = math.sin(self.t * 3 + phase)
+        rx = r * (0.55 + 0.25 * abs(math.cos(self.t * 2 + phase)))
+        cv.pen("#1d6fb0")
+        cv.polyf(cx, cy - r, cx + rx, cy - r * 0.2, cx, cy + r, cx - rx, cy - r * 0.2)
+        cv.pen("#4fd2ff")
+        cv.polyf(cx, cy - r, cx + rx, cy - r * 0.2, cx, cy + r * 0.55, cx - rx, cy - r * 0.2)
+        cv.pen("#c8f6ff")
+        cv.trif(cx, cy - r, cx - rx * 0.6, cy - r * 0.3, cx, cy - r * 0.15)
+        if tw > 0.85:
+            s = r * 0.5 * (tw - 0.85) / 0.15
+            cv.pen("#ffffff")
+            cv.rectf(cx + rx * 0.6 - s, cy - r * 0.7, s * 2, 1)
+            cv.rectf(cx + rx * 0.6, cy - r * 0.7 - s, 1, s * 2)
+
+    def _render_gems(self, cv):
+        T = self.T
+        for i, (gx, gy) in enumerate(self.gems):
+            x = self.sx(gx)
+            if x < -T or x > self.Wpx + T:
+                continue
+            y = self.sy(gy) + math.sin(self.t * 2.5 + gx * 0.7) * T * 0.06
+            self._gem(cv, x, y, T * 0.3, gx * 0.9)
+
+    # ---- enemies ----------------------------------------------------------- #
+    def _render_enemies(self, cv):
+        T = self.T
+        for e in self.enemies:
+            x = self.sx(e.x)
+            if x < -T * 2 or x > self.Wpx + T * 2:
+                continue
+            if not e.alive and e.dead_t > 0.5:
+                continue
+            y = self.sy(e.y)
+            if e.kind == "slug":
+                self._art_slug(cv, x, y, e)
+            else:
+                self._art_bat(cv, x, y, e)
+
+    def _art_slug(self, cv, x, y, e):
+        T = self.T
+        w, h = e.w * T, e.h * T
+        base = y + h
+        if not e.alive:
+            a = 1 - e.dead_t / 0.5
+            cv.pen(alpha("#6cc040", a))
+            cv.rrectf(x, base - h * 0.25, w, h * 0.25, h * 0.12)
+            return
+        wob = math.sin(self.t * 7 + e.phase) * 0.06
+        bw = w * (1 + wob)
+        bx = x + (w - bw) / 2
+        bh = h * (0.78 - wob)
+        cv.pen(alpha("#000000", 0.22))
+        cv.rrectf(bx + 2, base - T * 0.08, bw, T * 0.1, T * 0.05)
+        cv.pen("#3f8a2a")
+        cv.rrectf(bx, base - bh, bw, bh, bh * 0.5)
+        cv.pen("#7ad04a")
+        cv.rrectf(bx + 2, base - bh + 1, bw - 4, bh * 0.75, bh * 0.45)
+        cv.pen("#b4f07a")
+        cv.rrectf(bx + bw * 0.2, base - bh + 3, bw * 0.4, max(2, bh * 0.14), bh * 0.07)
+        # shell spiral
+        cv.pen("#c8843a")
+        sx = bx + bw * (0.38 if e.dir > 0 else 0.62)
+        cv.circf(sx, base - bh * 0.95, bh * 0.55)
+        cv.pen("#e6a858")
+        cv.circf(sx, base - bh * 0.95, bh * 0.36)
+        cv.pen("#c8843a")
+        cv.circf(sx, base - bh * 0.95, bh * 0.16)
+        # eye stalks
+        hx = bx + (bw * 0.9 if e.dir > 0 else bw * 0.1)
+        cv.pen("#3f8a2a")
+        cv.thickness(max(2, T * 0.05))
+        for k in (-1, 1):
+            ex = hx + k * T * 0.06 + e.dir * T * 0.05
+            ey = base - bh - T * 0.2 - (k > 0) * T * 0.04
+            cv.line(hx, base - bh * 0.6, ex, ey)
+        cv.thickness(1)
+        for k in (-1, 1):
+            ex = hx + k * T * 0.06 + e.dir * T * 0.05
+            ey = base - bh - T * 0.2 - (k > 0) * T * 0.04
+            cv.pen("#ffffff")
+            cv.circf(ex, ey, T * 0.07)
+            cv.pen("#1a1a26")
+            cv.circf(ex + e.dir * T * 0.025, ey, T * 0.035)
+
+    def _art_bat(self, cv, x, y, e):
+        T = self.T
+        cx, cy = x + e.w * T / 2, y + e.h * T / 2
+        if not e.alive:
+            a = 1 - e.dead_t / 0.5
+            cv.pen(alpha("#8a6ad8", a))
+            cv.circf(cx, cy + e.dead_t * T * 2, T * 0.2)
+            return
+        flap = math.sin(self.t * 16 + e.phase)
+        wy = cy - T * 0.05 + flap * T * 0.28
+        ww = T * 0.62
+        for k in (-1, 1):
+            cv.pen("#4a2f8a")
+            cv.polyf(cx + k * T * 0.12, cy - T * 0.1,
+                     cx + k * ww, wy - T * 0.12,
+                     cx + k * ww * 0.85, wy + T * 0.08,
+                     cx + k * ww * 0.55, wy + T * 0.02,
+                     cx + k * ww * 0.35, wy + T * 0.14,
+                     cx + k * T * 0.12, cy + T * 0.12)
+        cv.pen("#6a4ab8")
+        cv.circf(cx, cy, T * 0.24)
+        cv.trif(cx - T * 0.18, cy - T * 0.12, cx - T * 0.1, cy - T * 0.36, cx - T * 0.02, cy - T * 0.18)
+        cv.trif(cx + T * 0.18, cy - T * 0.12, cx + T * 0.1, cy - T * 0.36, cx + T * 0.02, cy - T * 0.18)
+        cv.pen("#8a6ad8")
+        cv.circf(cx - T * 0.06, cy - T * 0.07, T * 0.1)
+        cv.pen("#ffe04a")
+        cv.circf(cx - T * 0.08 + e.dir * T * 0.04, cy - T * 0.02, T * 0.055)
+        cv.circf(cx + T * 0.08 + e.dir * T * 0.04, cy - T * 0.02, T * 0.055)
+        cv.pen("#ffffff")
+        cv.trif(cx - T * 0.05, cy + T * 0.1, cx - T * 0.02, cy + T * 0.18, cx + T * 0.0, cy + T * 0.1)
+
+    # ---- the player: Lacey the sneaker ------------------------------------ #
+    def _render_player(self, cv):
+        if self.mode == "title":
+            return
+        T = self.T
+        cx = self.sx(self.px + PW / 2)
+        by = self.sy(self.py + PH)
+        flip = 1.0
+        if self.mode == "dead":
+            flip = -1.0
+            by -= PH * T
+        bob = 0.0
+        if self.on_ground and abs(self.vx) > 0.3 and self.mode == "play":
+            bob = -abs(math.sin(self.run_phase * math.pi)) * T * 0.1
+        sq = self.squash
+        # shadow
+        if self.mode != "dead":
+            cv.pen(alpha("#000000", 0.22 if self.on_ground else 0.12))
+            cv.rrectf(cx - T * 0.42, by - T * 0.06, T * 0.84, T * 0.12, T * 0.06)
+        tilt = 0.0
+        if not self.on_ground and self.mode == "play":
+            tilt = max(-0.12, min(0.12, self.vy * 0.006))
+        elif abs(self.vx) > 0.3:
+            tilt = -0.06 * (abs(self.vx) / SPRINT)
+        self.draw_sneaker(cv, cx, by + bob, T, self.face, 1 + sq * 0.6, (1 - sq) * flip, tilt,
+                          self.vy, self.mode == "dead")
+
+    def draw_sneaker(self, cv, cx, by, T, face, sxf, syf, tilt, vy, dead):
+        def P(ux, uy):
+            ux2 = ux + tilt * uy * -1.0       # lean forward/back
+            return (cx + face * ux2 * T * sxf, by + uy * T * syf)
+
+        def poly(pts):
+            out = []
+            for ux, uy in pts:
+                out.extend(P(ux, uy))
+            cv.polyf(*out)
+
+        red, red_dk, red_hi = "#e8443a", "#b02a24", "#ff7a66"
+        # upper (side view, toe to the right before mirroring)
+        upper = [(-0.46, -0.14), (-0.48, -0.66), (-0.40, -0.80), (-0.26, -0.80),
+                 (-0.12, -0.70), (0.00, -0.88), (0.14, -0.86), (0.20, -0.62),
+                 (0.36, -0.48), (0.48, -0.34), (0.50, -0.18), (0.46, -0.12)]
+        cv.pen(red_dk)
+        poly(upper)
+        cv.pen(red)
+        poly([(-0.42, -0.16), (-0.44, -0.64), (-0.37, -0.76), (-0.27, -0.76),
+              (-0.12, -0.65), (0.01, -0.83), (0.12, -0.81), (0.17, -0.60),
+              (0.33, -0.46), (0.45, -0.33), (0.46, -0.20), (0.42, -0.16)])
+        cv.pen(red_hi)
+        poly([(-0.38, -0.62), (-0.33, -0.73), (-0.27, -0.73), (-0.30, -0.60)])
+        # collar opening + heel tab
+        cv.pen("#3a1214")
+        poly([(-0.37, -0.77), (-0.26, -0.77), (-0.14, -0.69), (-0.30, -0.70)])
+        cv.pen("#f2c94a")
+        poly([(-0.50, -0.66), (-0.44, -0.66), (-0.44, -0.40), (-0.50, -0.42)])
+        # side stripe (a wave, not anyone's logo)
+        cv.pen("#fbf5e8")
+        poly([(-0.36, -0.30), (-0.18, -0.42), (0.02, -0.36), (0.22, -0.44),
+              (0.24, -0.36), (0.03, -0.27), (-0.18, -0.33), (-0.34, -0.22)])
+        # laces
+        cv.pen("#fbf5e8")
+        cv.thickness(max(1, T * 0.05))
+        for k in range(3):
+            a = P(0.02 + k * 0.07, -0.80 + k * 0.09)
+            b = P(0.16 + k * 0.07, -0.74 + k * 0.10)
+            cv.line(a[0], a[1], b[0], b[1])
+        cv.thickness(1)
+        # sole
+        cv.pen("#f4f1ea")
+        poly([(-0.50, -0.17), (0.48, -0.17), (0.54, -0.10), (0.50, 0.0), (-0.50, 0.0),
+              (-0.53, -0.08)])
+        cv.pen("#c9c1b0")
+        poly([(-0.50, -0.04), (0.51, -0.04), (0.50, 0.0), (-0.50, 0.0)])
+        cv.pen("#7ad0ff")
+        poly([(-0.30, -0.15), (-0.10, -0.15), (-0.10, -0.07), (-0.30, -0.07)])
+        # eye on the toe box
+        ex, ey = P(0.30, -0.36)
+        r = T * 0.115
+        cv.pen("#ffffff")
+        cv.circf(ex, ey, r)
+        cv.pen("#3a1214")
+        cv.circ(ex, ey, r)
+        if dead:
+            cv.thickness(max(1, T * 0.04))
+            cv.line(ex - r * 0.6, ey - r * 0.6, ex + r * 0.6, ey + r * 0.6)
+            cv.line(ex - r * 0.6, ey + r * 0.6, ex + r * 0.6, ey - r * 0.6)
+            cv.thickness(1)
+        else:
+            look = max(-0.4, min(0.4, vy * 0.03))
+            cv.pen("#1a1a2a")
+            cv.circf(ex + face * r * 0.35, ey + r * look, r * 0.52)
+            cv.pen("#ffffff")
+            cv.circf(ex + face * r * 0.2, ey - r * 0.25 + r * look, max(1, r * 0.18))
+            # brow
+            cv.pen("#3a1214")
+            a = P(0.20, -0.52)
+            b = P(0.40, -0.50)
+            cv.thickness(max(1, T * 0.04))
+            cv.line(a[0], a[1], b[0], b[1])
+            cv.thickness(1)
+
+    # ---- particles / floaters --------------------------------------------- #
+    def _render_fx(self, cv):
+        T = self.T
+        for p in self.particles:
+            a = p["life"] / p["max"]
+            x, y = self.sx(p["x"]), self.sy(p["y"])
+            if p["k"] == "gem":
+                self._gem(cv, x, y, T * 0.3, 0)
+                continue
+            cv.pen(alpha(p["c"], a * (0.7 if p["k"] == "dust" else 1)))
+            if p["k"] == "spark":
+                s = T * p["s"] * a
+                cv.trif(x - s, y, x, y - s * 1.6, x + s, y)
+                cv.trif(x - s, y, x, y + s * 1.6, x + s, y)
+            else:
+                cv.circf(x, y, T * p["s"] * (1.4 - a * 0.6))
+        cw = self.cw
+        for fx, fy, s, age in self.floaters:
+            a = 1 - age
+            x = self.sx(fx) - len(s) * cw / 2
+            y = self.sy(fy)
+            cv.pen(alpha("#1a1020", a * 0.6))
+            cv.text(x + 1, y + 1, s)
+            cv.pen(alpha("#fff4c0", a))
+            cv.text(x, y, s)
+
+    # ---- HUD ---------------------------------------------------------------- #
+    def _render_hud(self, cv):
+        if self.mode == "title":
+            return
+        T = self.T
+        cw, ch = self.cw, self.ch
+        pad = max(8, T // 4)
+        ph = max(ch * 2, int(T * 0.95))
+        midy = pad + ph / 2
+        base = midy + ch * 0.35
+        # left pill: lives, gems, score
+        w = cw * 30 + ph * 2
+        self._glass(cv, pad, pad, w, ph)
+        x = pad + ph * 0.25
+        s = ph / T * 0.62
+        self.draw_sneaker(cv, x + T * s * 0.5, midy + T * s * 0.42, T * s, 1, 1, 1, 0, 0, False)
+        x += T * s * 1.15
+        cv.pen(UI_TEXT)
+        cv.text(x, base, "x%d" % max(0, self.lives))
+        x += cw * 4
+        self._gem(cv, x + ph * 0.2, midy, ph * 0.26, 0)
+        x += ph * 0.5
+        cv.pen(UI_TEXT)
+        cv.text(x, base, "%d" % self.level_gems)
+        x += cw * 5
+        cv.pen(UI_MUTED)
+        cv.text(x, base, "SCORE")
+        cv.pen("#ffe48a")
+        cv.text(x + cw * 6, base, "%07d" % self.score)
+        # right pill: stage + timer
+        name = "%d-%s" % (self.level_idx + 1, self.L.name)
+        tstr = "%03d" % int(math.ceil(self.time_left))
+        w2 = cw * (len(name) + len(tstr) + 7) + ph * 0.5
+        x2 = self.Wpx - pad - w2
+        self._glass(cv, x2, pad, w2, ph)
+        cv.pen(UI_MUTED)
+        cv.text(x2 + ph * 0.3, base, name)
+        tx = x2 + w2 - ph * 0.3 - cw * (len(tstr) + 2)
+        # clock icon
+        cv.pen(UI_MUTED)
+        cv.circ(tx - cw * 0.2, midy, ch * 0.32)
+        cv.line(tx - cw * 0.2, midy, tx - cw * 0.2, midy - ch * 0.22)
+        cv.line(tx - cw * 0.2, midy, tx + cw * 0.2, midy)
+        warn = self.time_left < 30 and self.mode == "play"
+        cv.pen("#ff6a5a" if warn and int(self.t * 3) % 2 else UI_TEXT)
+        cv.text(tx + cw * 0.9, base, tstr)
+
+    def _glass(self, cv, x, y, w, h):
+        r = h * 0.45
+        cv.pen(alpha("#000000", 0.25))
+        cv.rrectf(x + 2, y + 3, w, h, r)
+        cv.pen(alpha(UI_GLASS, 0.72))
+        cv.rrectf(x, y, w, h, r)
+        cv.pen(alpha("#ffffff", 0.22))
+        cv.rrect(x, y, w, h, r)
+        cv.pen(alpha("#ffffff", 0.10))
+        cv.rrectf(x + r * 0.5, y + 2, w - r, max(2, h * 0.3), h * 0.15)
+
+    # ---- overlays ---------------------------------------------------------- #
+    def _center_text(self, cv, y, s, col, shadow=True):
+        x = (self.Wpx - len(s) * self.cw) / 2
+        if shadow:
+            cv.pen(alpha("#000000", 0.5))
+            cv.text(x + 1, y + 1, s)
+        cv.pen(col)
+        cv.text(x, y, s)
+
+    def _big_text(self, cv, y, s, col, max_frac=0.7):
+        sc = max(2, min(12, int(self.Wpx * max_frac / (8 * len(s)))))
+        sc = min(sc, max(2, int(self.Hpx * 0.14 / 16)))
+        w = 8 * sc * len(s)
+        x = (self.Wpx - w) / 2
+        cv.textmode("pixel", sc)
+        cv.pen(alpha("#000000", 0.45))
+        cv.text(x + sc * 2, y + sc * 2, s)
+        cv.pen(darken(col, 0.4))
+        cv.text(x + sc, y + sc, s)
+        cv.pen(col)
+        cv.text(x, y, s)
+        cv.textmode("smooth")
+        return sc
+
+    def _render_overlay(self, cv):
+        W, H = self.Wpx, self.Hpx
+        T = self.T
+        ch = self.ch
+        th = self.theme
+        if self.mode == "title":
+            cv.pen(alpha("#050816", 0.45))
+            cv.rectf(0, 0, W, H)
+            cw_ = min(W * 0.8, max(self.cw * 64, T * 16))
+            chh = min(H * 0.82, T * 10.5)
+            x0, y0 = (W - cw_) / 2, (H - chh) / 2
+            cv.pen(alpha("#000000", 0.35))
+            cv.rrectf(x0 + 6, y0 + 8, cw_, chh, T * 0.5)
+            cv.pen(alpha("#101632", 0.86))
+            cv.rrectf(x0, y0, cw_, chh, T * 0.5)
+            cv.pen(alpha("#ffffff", 0.25))
+            cv.rrect(x0, y0, cw_, chh, T * 0.5)
+            cv.pen(th["accent"])
+            cv.rrectf(x0 + T * 0.5, y0 + 3, cw_ - T, max(3, T * 0.08), T * 0.04)
+            sc = max(2, min(10, int(cw_ * 0.62 / (8 * 7))))
+            ty = y0 + chh * 0.08 + 13 * sc
+            wt = 8 * sc * 7
+            xt = x0 + (cw_ - wt) / 2 + T * 0.7
+            cv.textmode("pixel", sc)
+            cv.pen(alpha("#000000", 0.5))
+            cv.text(xt + sc * 2, ty + sc * 2, "SHOEHOP")
+            cv.pen("#b02a24")
+            cv.text(xt + sc, ty + sc, "SHOEHOP")
+            cv.pen("#ff6a52")
+            cv.text(xt, ty, "SHOEHOP")
+            cv.textmode("smooth")
+            hs = 16 * sc / T * 0.95
+            self.draw_sneaker(cv, xt - T * hs * 0.75, ty + sc * 2, T * hs, 1, 1, 1,
+                              math.sin(self.t * 3) * 0.05, 0, False)
+            y = ty + sc * 6 + ch * 1.2
+            self._center_text(cv, y, "a tiny platformer drawn with foot vector graphics", UI_MUTED)
+            y += ch * 2.0
+            rows_ = [("Left / Right   A / D", "run   (hold Shift to sprint)"),
+                     ("Space / Up / W / Z", "jump  (tap for a short hop)"),
+                     ("P   R   Q", "pause   restart stage   quit")]
+            kx = x0 + cw_ * 0.12
+            vx = x0 + cw_ * 0.52
+            for k, v in rows_:
+                cv.pen("#ffe48a")
+                cv.text(kx, y, k)
+                cv.pen(UI_TEXT)
+                cv.text(vx, y, v)
+                y += ch * 1.5
+            y += ch * 0.6
+            self._gem(cv, kx + T * 0.2, y - ch * 0.35, T * 0.25, 0)
+            cv.pen(UI_MUTED)
+            cv.text(kx + T * 0.6, y, "gems 100   stomp 200   goal 1000 + time bonus")
+            y += ch * 2.2
+            if int(self.t * 2) % 2 == 0:
+                self._center_text(cv, y, "-  press SPACE or ENTER to start  -", "#ffffff")
+            if not self.kitty:
+                self._center_text(cv, y0 + chh - ch * 0.8,
+                                  "(no key-release events from this terminal: controls use key repeat)",
+                                  "#ff9a7a", False)
+            return
+        if self.mode == "pause":
+            cv.pen(alpha("#050816", 0.5))
+            cv.rectf(0, 0, W, H)
+            self._big_text(cv, H * 0.45, "PAUSED", "#ffffff", 0.4)
+            self._center_text(cv, H * 0.45 + ch * 3, "press P to resume, Q to quit", UI_TEXT)
+            return
+        # banners
+        if self.mode == "intro":
+            a = min(1.0, self.mode_t * 4, (1.8 - self.mode_t) * 4)
+            bh = T * 2.6
+            y = H * 0.38
+            cv.pen(alpha("#0b1124", 0.75 * a))
+            cv.rectf(0, y, W, bh)
+            cv.pen(alpha(th["accent"], a))
+            cv.rectf(0, y, W, 3)
+            cv.rectf(0, y + bh - 3, W, 3)
+            self._big_text(cv, y + bh * 0.62, "STAGE %d" % (self.level_idx + 1), "#ffffff", 0.3)
+            self._center_text(cv, y + bh + ch * 1.4, self.L.name, "#ffffff")
+        elif self.mode == "clear":
+            y = H * 0.32
+            self._big_text(cv, y, "STAGE CLEAR!", "#ffe48a", 0.6)
+            self._center_text(cv, y + ch * 2.5, "time bonus  %d" % int(math.ceil(self.time_left) * 10),
+                              "#ffffff")
+            self._center_text(cv, y + ch * 4, "score  %07d" % self.score, "#ffffff")
+        elif self.mode in ("over", "win"):
+            cv.pen(alpha("#050816", 0.55))
+            cv.rectf(0, 0, W, H)
+            if self.mode == "over":
+                self._big_text(cv, H * 0.42, "GAME OVER", "#ff6a5a", 0.5)
+            else:
+                self._big_text(cv, H * 0.42, "YOU WIN!", "#7dff8a", 0.5)
+                self._center_text(cv, H * 0.42 + ch * 2, "Lacey hopped all the way home.", "#ffffff")
+            self._center_text(cv, H * 0.42 + ch * 3.5, "final score  %07d" % self.score, "#ffe48a")
+            self._center_text(cv, H * 0.42 + ch * 5.5, "SPACE to play again   Q to quit", UI_TEXT)
+
+
+# --------------------------------------------------------------------------- #
+#  input: legacy bytes + kitty keyboard protocol  ->  (token, event)
+#  event: 1 press, 2 repeat, 3 release
+# --------------------------------------------------------------------------- #
+KITTY_CODES = {97: "a", 100: "d", 119: "w", 115: "s", 122: "z", 107: "k", 104: "h",
+               108: "l", 112: "p", 114: "r", 113: "q", 32: "space", 13: "enter",
+               27: "esc", 57441: "shift", 57447: "shift"}
+ARROWS = {b"A": "up", b"B": "down", b"C": "right", b"D": "left"}
+CSI_RE = re.compile(rb"\x1b\[([0-9;:?]*)([\x20-\x2f]*)([\x40-\x7e])")
+
+
+def parse_input(buf, kitty=False):
+    """Returns (events, rest, info). events: list of (name, ev, mods)."""
+    out = []
+    info = {}
+    i = 0
+    n = len(buf)
+    while i < n:
+        b = buf[i]
+        if b == 0x1b:
+            if i + 1 >= n:
+                if kitty:
+                    break                      # kitty sends Esc as CSI 27u: wait for more
+                out.append(("esc", 1, 1))      # lone ESC at end of a read = Esc key
+                i += 1
+                continue
+            nb = buf[i + 1]
+            if nb == 0x5b:
+                m = CSI_RE.match(buf, i)
+                if not m:
+                    if n - i > 32:
+                        i += 2
+                        continue
+                    break
+                params, final = m.group(1), m.group(3)
+                i = m.end()
+                if final == b"u":
+                    if params.startswith(b"?"):
+                        info["kitty"] = True
+                        continue
+                    fields = params.split(b";")
+                    try:
+                        code = int(fields[0].split(b":")[0] or b"0")
+                        mods, ev = 1, 1
+                        if len(fields) > 1 and fields[1]:
+                            sub = fields[1].split(b":")
+                            mods = int(sub[0] or b"1")
+                            if len(sub) > 1 and sub[1]:
+                                ev = int(sub[1])
+                    except ValueError:
+                        continue
+                    name = KITTY_CODES.get(code)
+                    if code == 99 and (mods - 1) & 4:
+                        name = "ctrl-c"
+                    if name:
+                        out.append((name, ev, mods))
+                elif final in ARROWS:
+                    mods, ev = 1, 1
+                    fields = params.split(b";")
+                    if len(fields) > 1 and fields[1]:
+                        sub = fields[1].split(b":")
+                        try:
+                            mods = int(sub[0] or b"1")
+                            if len(sub) > 1 and sub[1]:
+                                ev = int(sub[1])
+                        except ValueError:
+                            pass
+                    out.append((ARROWS[final], ev, mods))
+                elif final == b"t":
+                    mt = re.match(rb"6;(\d+);(\d+)", params)
+                    if mt:
+                        info["cell"] = (int(mt.group(2)), int(mt.group(1)))
+                continue
+            if nb == 0x4f and i + 2 < n:               # SS3 arrows
+                name = ARROWS.get(buf[i + 2:i + 3])
+                if name:
+                    out.append((name, 1, 1))
+                i += 3
+                continue
+            out.append(("esc", 1, 1))
+            i += 1
+            continue
+        if b in (0x0d, 0x0a):
+            out.append(("enter", 1, 1))
+        elif b == 0x03:
+            out.append(("ctrl-c", 1, 1))
+        elif b == 0x20:
+            out.append(("space", 1, 1))
+        elif 0x21 <= b <= 0x7e:
+            c = chr(b)
+            out.append((c.lower(), 1, 2 if c.isupper() else 1))
+        i += 1
+    return out, buf[i:], info
+
+
+TOKENS = {"left": "left", "a": "left", "h": "left",
+          "right": "right", "d": "right", "l": "right",
+          "space": "jump", "up": "jump", "w": "jump", "z": "jump", "k": "jump",
+          "shift": "sprint"}
+
+
+# --------------------------------------------------------------------------- #
+#  terminal session
+# --------------------------------------------------------------------------- #
+class Term:
+    def __init__(self):
+        self.fd = sys.stdin.fileno()
+        self.old = None
+        self.kitty = False
+        self.cw, self.ch = 8, 16
+        self.pending = b""
+
+    def __enter__(self):
+        import termios
+        import tty
+        self.termios = termios
+        self.old = termios.tcgetattr(self.fd)
+        tty.setraw(self.fd)
+        self.w(ESC + "[?1049h" + ESC + "[2J" + ESC + "[?25l")
+        # push kitty keyboard flags (1 disambiguate | 2 event types | 8 all keys),
+        # query them back, then ask for the cell size; the 't' reply comes last.
+        self.w(ESC + "[>11u" + ESC + "[?u" + ESC + "[16t")
+        buf = b""
+        deadline = time.monotonic() + 0.4
+        while time.monotonic() < deadline:
+            r, _, _ = select.select([self.fd], [], [], max(0.0, deadline - time.monotonic()))
+            if not r:
+                break
+            buf += os.read(self.fd, 256)
+            _, rest, info = parse_input(buf)
+            if info.get("kitty"):
+                self.kitty = True
+            if "cell" in info:
+                self.cw, self.ch = info["cell"]
+                break
+        return self
+
+    def __exit__(self, *a):
+        self.w(ESC + "[<u" + ESC + "[?25h" + ESC + "[?1049l")
+        if self.old:
+            self.termios.tcsetattr(self.fd, self.termios.TCSADRAIN, self.old)
+
+    def w(self, s):
+        data = s.encode() if isinstance(s, str) else s
+        while data:
+            n = os.write(self.fd, data)
+            data = data[n:]
+
+
+def term_cells():
+    try:
+        sz = os.get_terminal_size(sys.stdout.fileno())
+        return sz.columns, sz.lines
+    except OSError:
+        return 80, 24
+
+
+# --------------------------------------------------------------------------- #
+#  main
+# --------------------------------------------------------------------------- #
+HELP = """shoehop - a side-scrolling platformer in foot vector graphics.
+Usage: shoehop              play (inside foot)
+       shoehop --dump [L] [X]   print one frame of stage L at column X (DCS)
+Keys:  Left/Right or A/D run (Shift sprints), Space/Up/W/Z jump,
+       P pause, R restart stage, Q/Esc quit.
+Env:   SHOEHOP_FORCE, SHOEHOP_PLAIN, SHOEHOP_SELFTEST, SHOEHOP_LEVEL=1..3"""
+
+
+def bot_wants_jump(g):
+    """Crude look-ahead for the selftest bot: hop pits, walls, spikes, foes."""
+    fx = g.px + PW
+    foot = int(math.floor(g.py + PH + 0.1))
+    for d in (0.6, 1.4):
+        tx = int(math.floor(fx + d))
+        if not (g.solid(tx, foot) or g.tile(tx, foot) == "="):
+            return True
+        if g.tile(tx, foot - 1) == "^" or g.solid(tx, foot - 1):
+            return True
+    for e in g.enemies:
+        if e.alive and 0 < e.x - fx < 2.2 and abs(e.y - g.py) < 2:
+            return True
+    return False
+
+
+def selftest():
+    """Headless: play each stage with a scripted 'hold right, hop a lot' bot,
+    render frames along the way, and check the command stream stays sane."""
+    worst = 0
+    for li in range(len(LEVELS)):
+        g = Game(8, 16, 160, 45)
+        g.kitty = True
+        g.load_level(li)
+        g.mode = "play"
+        maxx = 0.0
+        now = 0.0
+        deaths = []
+        for step in range(60 * 90):
+            now += 1 / 60
+            g.keys["right"] = True
+            g.keys["sprint"] = True
+            if g.on_ground and bot_wants_jump(g):
+                g.key_up("jump")
+                g.key_down("jump", now)
+            elif g.on_ground:
+                g.key_up("jump")
+            g.update(1 / 60, now)
+            if g.mode == "dead" and g.mode_t < 1 / 59:
+                deaths.append(round(g.px, 1))
+            if g.mode == "dead" and g.mode_t > 1.0:
+                g.lives = 3
+            maxx = max(maxx, g.px)
+            if step % 90 == 0:
+                f = g.render()
+                worst = max(worst, len(f))
+            if g.mode in ("clear", "win"):
+                break
+        print("stage %d (%s): bot reached x=%.1f/%d, mode=%s, score=%d, deaths at %s" % (
+            li + 1, LEVELS[li]().name, maxx, g.LW, g.mode, g.score, deaths[:8]))
+    for mode in ("title", "intro", "clear", "over", "win", "pause"):
+        g = Game(8, 16, 160, 45)
+        g.mode = mode
+        f = g.render()
+        assert f.count("\x1bP") == 1 and f.endswith("\x1b\\\x1b[?2026l")
+        worst = max(worst, len(f))
+    print("shoehop selftest OK: largest frame %d bytes" % worst)
+    return 0
+
+
+def dump(args):
+    li = int(args[0]) - 1 if args else 0
+    x = float(args[1]) if len(args) > 1 else None
+    cols, rows = (int(os.environ.get("COLUMNS", 160)), int(os.environ.get("LINES", 45)))
+    g = Game(int(os.environ.get("SHOEHOP_CW", 8)), int(os.environ.get("SHOEHOP_CH", 16)),
+             cols, rows)
+    g.load_level(max(0, min(len(LEVELS) - 1, li)))
+    g.mode = os.environ.get("SHOEHOP_MODE", "play")
+    g.t = 1.3
+    if x is not None:
+        g.checkpoint = int(x)
+        g.spawn()
+    g.cam = max(0.0, min(g.LW - g.view_w, g.px - g.view_w * 0.4))
+    sys.stdout.write(g.render())
+    return 0
+
+
+def main():
+    args = sys.argv[1:]
+    if any(a in ("-h", "--help") for a in args):
+        print(HELP)
+        return 0
+    if os.environ.get("SHOEHOP_SELFTEST"):
+        return selftest()
+    if args and args[0] == "--dump":
+        return dump(args[1:])
+    if not graphics_ok():
+        sys.stderr.write("shoehop needs a graphics-capable terminal (foot). "
+                         "Run it inside foot, or set SHOEHOP_FORCE=1.\n")
+        return 1
+
+    resized = {"flag": False}
+
+    def on_winch(_s, _f):
+        resized["flag"] = True
+    try:
+        signal.signal(signal.SIGWINCH, on_winch)
+    except (ValueError, OSError):
+        pass
+
+    start_level = 0
+    try:
+        start_level = max(0, min(len(LEVELS) - 1, int(os.environ.get("SHOEHOP_LEVEL", "1")) - 1))
+    except ValueError:
+        pass
+
+    with Term() as t:
+        cols, rows = term_cells()
+        g = Game(t.cw, t.ch, cols, rows)
+        g.kitty = t.kitty
+        g.load_level(start_level)
+        buf = b""
+        last = time.monotonic()
+        frame = 1 / 40.0
+        running = True
+        while running:
+            if resized["flag"]:
+                resized["flag"] = False
+                cols, rows = term_cells()
+                g.relayout(cols, rows)
+                t.w(ESC + "[2J")
+            t0 = time.monotonic()
+            t.w(g.render())
+            wait = max(0.0, frame - (time.monotonic() - t0))
+            r, _, _ = select.select([t.fd], [], [], wait)
+            now = time.monotonic()
+            dt = min(0.05, now - last)
+            last = now
+            if r:
+                try:
+                    data = os.read(t.fd, 8192)
+                except OSError:
+                    break
+                if not data:
+                    break
+                buf += data
+                events, buf, _ = parse_input(buf, g.kitty)
+                for name, ev, mods in events:
+                    if name == "ctrl-c" or (name == "q" and ev != 3):
+                        running = False
+                        break
+                    if name == "esc" and ev != 3:
+                        if g.mode == "play":
+                            g.mode = "pause"
+                        else:
+                            running = False
+                            break
+                        continue
+                    tok = TOKENS.get(name)
+                    if ev == 3:
+                        if tok:
+                            g.key_up(tok)
+                        continue
+                    if not g.kitty and mods > 1 and (mods - 1) & 1:
+                        g.key_down("sprint", now)
+                    if g.mode in ("title", "over", "win"):
+                        if name in ("space", "enter") and ev == 1:
+                            first = start_level if g.mode == "title" else 0
+                            g.score, g.lives = 0, 3
+                            g.load_level(first)
+                            g.mode, g.mode_t = "intro", 0.0
+                            g.keys.clear()
+                        continue
+                    if name == "p" and ev == 1 and g.mode in ("play", "pause"):
+                        g.mode = "pause" if g.mode == "play" else "play"
+                        g.keys.clear()
+                        continue
+                    if g.mode == "pause":
+                        continue
+                    if name == "r" and ev == 1 and g.mode == "play":
+                        g.lives = max(1, g.lives)
+                        g.load_level(g.level_idx)
+                        g.mode, g.mode_t = "intro", 0.0
+                        continue
+                    if tok:
+                        if ev == 2 and tok == "jump":
+                            g.keys["jump"] = True if g.kitty else now
+                        else:
+                            g.key_down(tok, now)
+            if g.mode != "pause":
+                g.update(dt, now)
+    return 0
+
+
+if __name__ == "__main__":
+    try:
+        sys.exit(main())
+    except KeyboardInterrupt:
+        sys.exit(130)

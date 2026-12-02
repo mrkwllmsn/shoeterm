@@ -6,7 +6,7 @@ dir=$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)   # this script's dir (shoescri
 root=$(CDPATH= cd -- "$dir/.." && pwd)             # repo root
 
 cp "$root/${SHOE_BUILD:-bld/debug}/foot" /usr/local/bin/shoe   # SHOE_BUILD=bld/release for build-pi.sh builds
-for tool in shoelace shoestring shoetable shoetree shoebling shoom shuggy shoexp shoemac shoeshine shoestat shoeclock; do
+for tool in shoelace shoestring shoetable shoetree shoebling shoom shuggy shoehop shoexp shoemac shoeshine shoestat shoeclock; do
   cp "$dir/$tool" "/usr/local/bin/$tool"
 done
 # shoexp imports these helper modules; they must sit next to it on PATH.

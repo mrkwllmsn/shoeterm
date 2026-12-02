@@ -388,6 +388,37 @@ cleanly on exit. Graphics-only like the other shoe tools (`SHOOM_FORCE=1` /
 `SHOOM_PLAIN=1` override the detection; `SHOOM_SELFTEST=1` renders one frame
 headless and exits, for CI). Stdlib-only Python.
 
+### shoehop — a side-scrolling platformer
+
+[`shoehop`](../shoescripts/shoehop) is a run-and-jump platformer starring
+Lacey, a small red sneaker. Three hand-built stages (Meadow Morning, Amber
+Canyon, Starlight Ruins), each with its own palette, parallax sky / mountains /
+hills / clouds, gems, crates to bump, springs, moving platforms and lifts,
+spikes, pits, slugs and bats, a checkpoint flag and a goal pole. The level is a
+tile grid; each frame draws only the columns in view (interior dirt merged into
+one `rectf` per run) and redraws the whole window at the home position.
+
+```sh
+./bld/debug/foot sh -c 'python3 shoescripts/shoehop'   # or, on PATH inside foot:
+shoehop
+```
+
+| Key | Action |
+|---|---|
+| Left / Right · A / D | run (hold Shift to sprint) |
+| Space / Up / W / Z | jump (release early for a short hop) |
+| P · R · Q / Esc | pause · restart stage · quit |
+
+A platformer needs real key **release** events, so shoehop pushes the kitty
+keyboard protocol (`ESC[>11u`: disambiguate + event types + all keys as
+escapes, popped with `ESC[<u` on exit) and confirms it with `ESC[?u`; foot
+supports it. Without it, controls fall back to key-repeat timing. Frames are
+wrapped in synchronized output (`ESC[?2026h/l`). `SHOEHOP_FORCE` /
+`SHOEHOP_PLAIN` override the detection, `SHOEHOP_LEVEL=1..3` picks the start
+stage, `SHOEHOP_SELFTEST=1` runs a headless bot through every stage and
+renders frames, and `shoehop --dump [stage] [column]` prints one frame's DCS.
+Stdlib-only Python.
+
 ## Notes and limitations
 
 - The image is placed at the current cursor position and scrolls with the

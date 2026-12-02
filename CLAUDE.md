@@ -193,6 +193,18 @@ ones print the commands / input they send so usage is self-documenting.
   `SHOOM_SELFTEST=1` renders one frame headless (no GUI) for a smoke check. v1
   is one hand-built level + contact-damage imps + one weapon (no enemy
   projectiles / doors / texture-mapped walls yet).
+- **`shoehop`** — a side-scrolling **platformer** (Python, stdlib only):
+  Lacey the red sneaker runs/jumps through 3 stages (Meadow / Canyon / Ruins,
+  per-stage theme + parallax), gems, bumpable crates, springs, moving
+  platforms + lifts, spikes, pits, stompable slugs/bats, checkpoint + goal.
+  Levels are built in code with a tiny `Level` builder (`ground/plat/blocks/
+  spikes/spring/mover/...`; heights count up from the bottom row, 15 rows).
+  Uses the **kitty keyboard protocol** (`ESC[>11u`, confirmed via `ESC[?u`,
+  popped with `ESC[<u`) for real key press/repeat/release — needed for held
+  running and variable-height jumps; falls back to key-repeat timing.
+  Jump apex ~3.4 tiles (platforms must be <=3 rows above the floor), spring
+  ~8.8. `SHOEHOP_SELFTEST=1` runs a look-ahead bot through every stage;
+  `shoehop --dump [stage] [col]` prints one frame (preview it without the GUI).
 - **`shoexp`** — a (lovingly fake) **Windows XP desktop**, mouse-driven. The
   "Bliss" wallpaper (sky gradient + bezier/polyf hill + cloud blobs), a
   Luna-blue taskbar with a green Start button + live tray clock, a Start menu,
