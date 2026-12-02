@@ -1,5 +1,6 @@
 # Changelog
 
+* [Unreleased](#unreleased)
 * [1.28.0](#1-28-0)
 * [1.27.0+gfx.1](#1-27-0-gfx-1)
 * [1.27.0](#1-27-0)
@@ -69,6 +70,51 @@
 * [1.2.2](#1-2-2)
 * [1.2.1](#1-2-1)
 * [1.2.0](#1-2-0)
+
+
+## Unreleased
+### Added
+### Changed
+
+* Cells with a non-default background colors, but otherwise empty, are
+  now preserved (not removed) when resizing a terminal window
+  ([#2462][2462]).
+
+[2462]: https://codeberg.org/dnkl/foot/issues/2462
+
+
+### Deprecated
+### Removed
+### Fixed
+
+* Use-after-free during shutdown when footclient and the client
+  application exit simultaneously in a short window ([#2432][2432]).
+* Crash when a buggy compositor sends an `ime_enter()` event with a
+  `NULL` surface ([#2467][2467]).
+* Possible memory leak when processing keymap data ([#2482][2482]).
+* Word-wise selection sometimes not working properly due to incorrect
+  selection direction ([#2483][2483]).
+* Crash in `xdg_output_handle_done()` if called when a terminal is in
+  the process of shutting down ([#2487][2487]).
+* Not responding to an OSC-52 query if clipboard source has no data
+  ([#2493][2493]).
+* `spawn-terminal` not using the command line options from the
+  original instance ([#1622][1622]).
+* High CPU usage after an escape sequence forced a refresh of the
+  margins ([#2511][2511]).
+
+[2432]: https://codeberg.org/dnkl/foot/pulls/2432
+[2467]: https://codeberg.org/dnkl/foot/issues/2467
+[2482]: https://codeberg.org/dnkl/foot/pulls/2482
+[2483]: https://codeberg.org/dnkl/foot/issues/2483
+[2487]: https://codeberg.org/dnkl/foot/issues/2487
+[2493]: https://codeberg.org/dnkl/foot/issues/2493
+[1622]: https://codeberg.org/dnkl/foot/issues/1622
+[2511]: https://codeberg.org/dnkl/foot/issues/2511
+
+
+### Security
+### Contributors
 
 
 ## 1.28.0
